@@ -1,0 +1,94 @@
+[project]
+name = "virtual-chef"
+version = "0.1.0"
+description = "Deterministic recipe ingestion and meal-prep shopping diff CLI"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27.0",
+    "pydantic>=2.0.0",
+]
+
+[project.scripts]
+virtual-chef = "virtual_chef.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/virtual_chef"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.9.0",
+    "pyright>=1.1.390",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "tests"]
+testpaths = ["tests"]
+
+[tool.pyright]
+include = ["src", "tests"]
+extraPaths = ["src"]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+
+[tool.ruff]
+include = ["src/**/*.py", "tests/**/*.py"]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "B",        # bugbear
+    "UP",       # pyupgrade
+    "FA",       # future annotations
+    "SIM",      # simplify
+    "C4",       # comprehensions
+    "RUF",      # ruff-specific
+    "PIE",      # misc lints
+    "PGH",      # pygrep hooks (no blanket ignores)
+    "ISC",      # implicit string concatenation
+    "T10",      # debugger left in
+    "RET",      # return statements
+    "PERF",     # performance anti-patterns
+    "PLE",      # pylint errors
+    "PLW",      # pylint warnings
+    "N",        # pep8 naming
+    "A",        # shadowed builtins
+    "ARG",      # unused arguments
+    "FBT",      # boolean flags must be passed by keyword
+    "SLF",      # no reaching into another module's or object's privates
+    "FURB",     # modern idioms
+    "ERA",      # no commented-out code
+    "C90",      # cyclomatic complexity
+    "PLR0911",  # too many returns
+    "PLR0912",  # too many branches
+    "PLR0915",  # too many statements
+]
+ignore = [
+    "E501",     # the formatter owns line length; long messages and regexes stay on one line
+    "PERF203",  # try/except in a loop costs nothing on 3.11+
+]
+# En dash and em dash are used intentionally in ranges and display strings.
+allowed-confusables = ["–", "—"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["FBT003"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.pylint]
+max-branches = 15
+max-returns = 15
+max-statements = 50
+
+[tool.ruff.lint.flake8-implicit-str-concat]
+allow-multiline = true
