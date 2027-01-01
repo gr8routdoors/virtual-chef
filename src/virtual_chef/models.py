@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from enum import StrEnum
 from typing import Literal
 from urllib.parse import urlparse
@@ -55,13 +56,35 @@ class VirtualChefError(Exception):
         return ErrorPayload(error_code=self.error_code, message=self.message, url=self.url)
 
 
-def _validate_http_url(value: str) -> str:
+def validate_http_url(value: str) -> str:
+    """Validate that ``value`` is an HTTP(S) URL with a valid host and optional port."""
     stripped = value.strip()
     parsed = urlparse(stripped)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
         msg = f"Invalid HTTP(S) URL: {value!r}"
         raise ValueError(msg)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        msg = f"Invalid URL port in {value!r}: {exc}"
+        raise ValueError(msg) from exc
     return stripped
+
+
+def _reject_bool(value: object) -> object:
+    if isinstance(value, bool):
+        msg = "Boolean values are not valid numeric quantities"
+        raise ValueError(msg)
+    return value
+
+
+def _validate_positive_finite(value: int | float | None, *, field_name: str) -> int | float | None:
+    if value is None:
+        return None
+    if not math.isfinite(value) or value <= 0:
+        msg = f"{field_name} must be a finite positive number when provided"
+        raise ValueError(msg)
+    return value
 
 
 class Ingredient(BaseModel):
@@ -74,13 +97,16 @@ class Ingredient(BaseModel):
     notes: str | None = None
     aisle: Aisle = Aisle.OTHER
 
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def _reject_bool_quantity(cls, value: object) -> object:
+        return _reject_bool(value)
+
     @field_validator("quantity")
     @classmethod
     def _validate_quantity(cls, value: float | None) -> float | None:
-        if value is not None and value <= 0:
-            msg = "Ingredient quantity must be positive when provided"
-            raise ValueError(msg)
-        return value
+        validated = _validate_positive_finite(value, field_name="Ingredient quantity")
+        return float(validated) if validated is not None else None
 
 
 class Recipe(BaseModel):
@@ -101,15 +127,17 @@ class Recipe(BaseModel):
     @field_validator("source_url")
     @classmethod
     def _validate_source_url(cls, value: str) -> str:
-        return _validate_http_url(value)
+        return validate_http_url(value)
+
+    @field_validator("servings", "prep_time_min", "cook_time_min", "total_time_min", mode="before")
+    @classmethod
+    def _reject_bool_numerics(cls, value: object) -> object:
+        return _reject_bool(value)
 
     @field_validator("servings")
     @classmethod
     def _validate_servings(cls, value: int | float | None) -> int | float | None:
-        if value is not None and value <= 0:
-            msg = "servings must be positive when provided"
-            raise ValueError(msg)
-        return value
+        return _validate_positive_finite(value, field_name="servings")
 
     @field_validator("prep_time_min", "cook_time_min", "total_time_min")
     @classmethod
@@ -126,13 +154,15 @@ class PlanSelection(BaseModel):
     recipe: Recipe
     target_servings: int | float | None = None
 
+    @field_validator("target_servings", mode="before")
+    @classmethod
+    def _reject_bool_target_servings(cls, value: object) -> object:
+        return _reject_bool(value)
+
     @field_validator("target_servings")
     @classmethod
     def _validate_target_servings(cls, value: int | float | None) -> int | float | None:
-        if value is not None and value <= 0:
-            msg = "target_servings must be positive when provided"
-            raise ValueError(msg)
-        return value
+        return _validate_positive_finite(value, field_name="target_servings")
 
 
 class PantryItem(BaseModel):
@@ -158,6 +188,17 @@ class ShoppingItem(BaseModel):
     aisle: Aisle
     sources: list[str] = Field(default_factory=list[str])
     display: str = Field(min_length=1)
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def _reject_bool_quantity(cls, value: object) -> object:
+        return _reject_bool(value)
+
+    @field_validator("quantity")
+    @classmethod
+    def _validate_quantity(cls, value: float | None) -> float | None:
+        validated = _validate_positive_finite(value, field_name="ShoppingItem quantity")
+        return float(validated) if validated is not None else None
 
 
 class ExcludedPantryItem(BaseModel):

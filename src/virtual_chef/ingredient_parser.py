@@ -31,8 +31,13 @@ UNICODE_FRACTIONS: dict[str, tuple[int, int]] = {
 }
 
 _UNICODE_FRAC_CLASS = "".join(UNICODE_FRACTIONS.keys())
-_SINGLE_NUM = rf"(?:\d+\s+\d+/\d+|\d+\s*[{_UNICODE_FRAC_CLASS}]|\d+/\d+|[{_UNICODE_FRAC_CLASS}]|\d+(?:\.\d+)?|\.\d+)"
+# Order longest/most-specific number forms first (including hyphenated mixed numbers like "1-1/2").
+_SINGLE_NUM = (
+    rf"(?:\d+\s+\d+/\d+|\d+-\d+/\d+|\d+\s*[{_UNICODE_FRAC_CLASS}]"
+    rf"|\d+/\d+|[{_UNICODE_FRAC_CLASS}]|\d+(?:\.\d+)?|\.\d+)"
+)
 _ATTACHED_UNIT_LOOKAHEAD = r"(?:kg|ml|oz|lb|lbs|tsp|tbsp|cup|cups|g|l)(?:\.|\s|$)"
+_HYPHEN_MIXED_RE = re.compile(r"^(\d+)-(\d+/\d+)$")
 
 _RANGE_RE = re.compile(
     rf"^(?P<low>{_SINGLE_NUM})\s*(?P<sep>[-–—]|\bto\b)\s*(?P<high>{_SINGLE_NUM})(?=\s|{_ATTACHED_UNIT_LOOKAHEAD}|$)",
@@ -42,14 +47,13 @@ _SINGLE_QTY_RE = re.compile(
     rf"^(?P<qty>{_SINGLE_NUM})(?=\s|{_ATTACHED_UNIT_LOOKAHEAD}|$)",
     re.IGNORECASE,
 )
-_LEADING_PAREN_RE = re.compile(r"^\(([^()]+)\)\s*")
-_TRAILING_PAREN_RE = re.compile(r"\s*\(([^()]+)\)\s*$")
 _ALTERNATIVE_RE = re.compile(r"\bor\b", re.IGNORECASE)
 _TRAILING_QUALIFIER_RE = re.compile(
     r"\s+(to taste|as needed|for serving|for garnish|for topping|optional)$",
     re.IGNORECASE,
 )
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+# Match real HTML tags/comments only so escaped/literal comparisons like "<1/4 inch" are preserved.
+_HTML_TAG_RE = re.compile(r"<!--.*?-->|</?[A-Za-z][^>]*>", re.DOTALL)
 
 # Multi-word canonical units checked before single-token units.
 _MULTIWORD_UNITS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -130,6 +134,33 @@ _UNIT_ALIASES: dict[str, str] = {
     "pinches": "pinch",
 }
 
+# Following words where leading "whole" is an ingredient modifier, not a count unit
+# (e.g. "2 whole wheat tortillas", "2 whole grain buns").
+_WHOLE_MODIFIER_NEXT_WORDS: frozenset[str] = frozenset(
+    {
+        "wheat",
+        "grain",
+        "grains",
+        "milk",
+        "oat",
+        "oats",
+        "kernel",
+        "peeled",
+        "black",
+        "white",
+        "allspice",
+        "clove",
+        "cloves",
+        "nutmeg",
+        "peppercorn",
+        "peppercorns",
+        "seed",
+        "seeds",
+        "almond",
+        "almonds",
+    }
+)
+
 _SINGLE_TOKEN_RE = re.compile(r"^([A-Za-z_]+\.?)(?=\s|$)")
 
 # Safe unambiguous leading prep adjectives (Section 5.2).
@@ -194,9 +225,14 @@ def decode_unicode_fraction(text: str) -> str:
     return "".join(result)
 
 
+def _normalize_mixed_display(token: str) -> str:
+    decoded = decode_unicode_fraction(token.strip())
+    return _HYPHEN_MIXED_RE.sub(r"\1 \2", decoded)
+
+
 def _parse_number_token(token: str) -> float:
     """Parse a single numeric token (mixed number, fraction, decimal, or int)."""
-    cleaned = decode_unicode_fraction(token.strip())
+    cleaned = _normalize_mixed_display(token)
     parts = cleaned.split()
     total = Fraction(0)
     for part in parts:
@@ -215,29 +251,36 @@ def _parse_number_token(token: str) -> float:
 def _extract_quantity(text: str) -> tuple[float | None, str, str | None]:
     """Extract leading quantity (range, mixed number, fraction, decimal, or int).
 
-    Returns ``(quantity, remainder, range_note)``.
+    Returns ``(quantity, remainder, range_note)``. Malformed fractions (such as
+    zero denominators) are treated as unquantified rather than raising.
     """
     range_match = _RANGE_RE.match(text)
     if range_match is not None:
         low_raw = range_match.group("low").strip()
         high_raw = range_match.group("high").strip()
         sep = range_match.group("sep").strip().lower()
-        low_val = _parse_number_token(low_raw)
-        high_val = _parse_number_token(high_raw)
+        try:
+            low_val = _parse_number_token(low_raw)
+            high_val = _parse_number_token(high_raw)
+        except ValueError:
+            return None, text, None
         remainder = text[range_match.end() :].lstrip()
-        # Handle hyphenated mixed numbers like "1-1/2" (integer followed by proper fraction < 1).
+        # Handle standalone hyphenated mixed numbers like "1-1/2" when regex backtracks.
         if sep in {"-", "–", "—"} and low_raw.isdigit() and 0 < high_val < 1:
             return low_val + high_val, remainder, None
         upper = max(low_val, high_val)
         if upper <= 0:
             return None, text, None
-        low_display = decode_unicode_fraction(low_raw)
-        high_display = decode_unicode_fraction(high_raw)
+        low_display = _normalize_mixed_display(low_raw)
+        high_display = _normalize_mixed_display(high_raw)
         return upper, remainder, f"range {low_display}-{high_display}"
 
     single_match = _SINGLE_QTY_RE.match(text)
     if single_match is not None:
-        qty = _parse_number_token(single_match.group("qty"))
+        try:
+            qty = _parse_number_token(single_match.group("qty"))
+        except ValueError:
+            return None, text, None
         if qty <= 0:
             return None, text, None
         remainder = text[single_match.end() :].lstrip()
@@ -246,18 +289,100 @@ def _extract_quantity(text: str) -> tuple[float | None, str, str | None]:
     return None, text, None
 
 
-def _extract_leading_parens(text: str, notes: list[str]) -> str:
-    """Pull leading parenthetical chunks (e.g. '(14.5 oz)') into notes."""
-    remaining = text
-    while True:
-        match = _LEADING_PAREN_RE.match(remaining)
-        if match is None:
+def _unwrap_outer_parens(text: str) -> str:
+    """Strip redundant outer wrapping parentheses while keeping inner balanced groups."""
+    cleaned = text.strip()
+    while len(cleaned) >= 2 and cleaned[0] == "(" and cleaned[-1] == ")":
+        depth = 0
+        wraps_whole = True
+        for idx, ch in enumerate(cleaned):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(cleaned) - 1:
+                    wraps_whole = False
+                    break
+        if not wraps_whole or depth != 0:
             break
-        inner = match.group(1).strip()
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def _find_matching_close_paren(text: str, start: int) -> int | None:
+    depth = 0
+    for idx in range(start, len(text)):
+        if text[idx] == "(":
+            depth += 1
+        elif text[idx] == ")":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return None
+
+
+def _find_matching_open_paren(text: str, end: int) -> int | None:
+    depth = 0
+    for idx in range(end, -1, -1):
+        if text[idx] == ")":
+            depth += 1
+        elif text[idx] == "(":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return None
+
+
+def _extract_leading_parens(text: str, notes: list[str]) -> str:
+    """Pull balanced leading parenthetical chunks (e.g. '(14.5 oz)') into notes."""
+    remaining = text
+    while remaining.startswith("("):
+        close_idx = _find_matching_close_paren(remaining, 0)
+        if close_idx is None:
+            break
+        inner = _unwrap_outer_parens(remaining[1:close_idx])
         if inner:
             notes.append(inner)
-        remaining = remaining[match.end() :].lstrip()
+        remaining = remaining[close_idx + 1 :].lstrip()
     return remaining
+
+
+def _extract_trailing_parens(text: str) -> tuple[str, list[str]]:
+    """Strip balanced trailing parenthetical chunks, returning ``(remainder, extracted_notes)``."""
+    remaining = text.rstrip()
+    extracted_reversed: list[str] = []
+    while remaining.endswith(")"):
+        open_idx = _find_matching_open_paren(remaining, len(remaining) - 1)
+        if open_idx is None:
+            break
+        candidate_rest = remaining[:open_idx].rstrip()
+        if not candidate_rest:
+            break
+        inner = _unwrap_outer_parens(remaining[open_idx + 1 : -1])
+        if inner:
+            extracted_reversed.append(inner)
+        remaining = candidate_rest
+    extracted_reversed.reverse()
+    return remaining, extracted_reversed
+
+
+def _split_first_top_level_comma(text: str) -> tuple[str, str | None]:
+    """Split ``text`` on the first comma occurring outside any parentheses."""
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return text[:idx].strip(), text[idx + 1 :].strip()
+    return text.strip(), None
+
+
+def _strip_leading_of(remainder: str) -> str:
+    if remainder.lower().startswith("of "):
+        return remainder[3:].lstrip()
+    return remainder
 
 
 def _extract_unit(text: str) -> tuple[str | None, str]:
@@ -265,7 +390,7 @@ def _extract_unit(text: str) -> tuple[str | None, str]:
     for pattern, canonical in _MULTIWORD_UNITS:
         match = pattern.match(text)
         if match is not None:
-            return canonical, text[match.end() :].lstrip()
+            return canonical, _strip_leading_of(text[match.end() :].lstrip())
 
     token_match = _SINGLE_TOKEN_RE.match(text)
     if token_match is None:
@@ -279,9 +404,12 @@ def _extract_unit(text: str) -> tuple[str | None, str]:
         return None, text
 
     remainder = text[token_match.end() :].lstrip()
-    if remainder.lower().startswith("of "):
-        remainder = remainder[3:].lstrip()
-    return canonical, remainder
+    if canonical == "whole":
+        first_next = remainder.split(None, 1)[0].strip(",;.").lower() if remainder else ""
+        if first_next in _WHOLE_MODIFIER_NEXT_WORDS:
+            return None, text
+
+    return canonical, _strip_leading_of(remainder)
 
 
 def _strip_leading_prep(name: str, *, unit: str | None, notes: list[str]) -> str:
@@ -315,12 +443,13 @@ def parse_ingredient(raw: str, *, warnings: list[str] | None = None) -> Ingredie
     Non-fatal diagnostics (such as alternatives like ``"lime or lemon"``) are
     appended to ``warnings`` when a list is provided.
     """
-    cleaned_raw = _HTML_TAG_RE.sub("", html.unescape(raw)).replace("\xa0", " ").strip()
+    without_tags = _HTML_TAG_RE.sub(" ", raw)
+    cleaned_raw = re.sub(r"\s+", " ", html.unescape(without_tags).replace("\xa0", " ")).strip()
     if not cleaned_raw:
         msg = "Ingredient line cannot be empty"
         raise ValueError(msg)
 
-    working = re.sub(r"\s+", " ", cleaned_raw)
+    working = cleaned_raw
     notes: list[str] = []
 
     quantity, working, range_note = _extract_quantity(working)
@@ -333,35 +462,25 @@ def parse_ingredient(raw: str, *, warnings: list[str] | None = None) -> Ingredie
         unit, working = _extract_unit(working)
         working = _extract_leading_parens(working, notes)
 
-    # Extract trailing parenthetical notes before splitting on commas so commas
-    # inside parentheses stay intact.
-    while True:
-        trailing_paren = _TRAILING_PAREN_RE.search(working)
-        if trailing_paren is None:
-            break
-        candidate_rest = working[: trailing_paren.start()].strip()
-        if not candidate_rest:
-            break
-        inner = trailing_paren.group(1).strip()
-        if inner:
-            notes.append(inner)
-        working = candidate_rest
+    working, line_trailing_notes = _extract_trailing_parens(working)
+    head, tail = _split_first_top_level_comma(working)
+    head, head_trailing_notes = _extract_trailing_parens(head)
+    notes.extend(head_trailing_notes)
 
-    if "," in working:
-        head, tail = working.split(",", 1)
-        working = head.strip()
-        tail_clean = tail.strip()
+    if tail:
+        tail_clean = _unwrap_outer_parens(tail)
         if tail_clean:
             notes.append(tail_clean)
+    notes.extend(line_trailing_notes)
 
-    qualifier_match = _TRAILING_QUALIFIER_RE.search(working)
+    qualifier_match = _TRAILING_QUALIFIER_RE.search(head)
     if qualifier_match is not None:
-        candidate_name = working[: qualifier_match.start()].strip(" ,-")
+        candidate_name = head[: qualifier_match.start()].strip(" ,-")
         if candidate_name:
             notes.append(qualifier_match.group(1).strip().lower())
-            working = candidate_name
+            head = candidate_name
 
-    name = re.sub(r"\s+", " ", working).strip(" ,;-").lower()
+    name = re.sub(r"\s+", " ", head).strip(" ,;-").lower()
     if not name:
         name = cleaned_raw.lower()
 

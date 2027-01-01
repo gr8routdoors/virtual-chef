@@ -47,7 +47,7 @@ uv run pytest
 ### Run CLI Locally
 
 ```bash
-uv run virtual-chef ingest https://downshiftology.com/recipes/mediterranean-chicken-bowl/ --html-file tests/fixtures/downshiftology.html
+uv run virtual-chef ingest https://downshiftology.com/recipes/greek-sheet-pan-chicken/ --html-file tests/fixtures/downshiftology.html
 ```
 
 ## Conventions

@@ -12,16 +12,23 @@ import httpx
 from pydantic import ValidationError
 
 from virtual_chef.ingredient_parser import UNICODE_FRACTIONS, decode_unicode_fraction, parse_ingredient
-from virtual_chef.models import ErrorCode, Ingredient, Recipe, VirtualChefError
+from virtual_chef.models import ErrorCode, Ingredient, Recipe, VirtualChefError, validate_http_url
 
 DEFAULT_USER_AGENT = "virtual-chef/0.1 (+https://github.com/gr8routdoors/virtual-chef)"
 DEFAULT_TIMEOUT_SECONDS = 15.0
 
+# Reject bare trailing 'T' (e.g. "P0DT") via (?=\d) and accept zero-padded durations (e.g. "P0Y0M0DT30M").
 _ISO_DURATION_RE = re.compile(
-    r"^P(?:(?P<days>\d+(?:\.\d+)?)D)?(?:T(?:(?P<hours>\d+(?:\.\d+)?)H)?(?:(?P<minutes>\d+(?:\.\d+)?)M)?(?:(?P<seconds>\d+(?:\.\d+)?)S)?)?$",
+    r"^P"
+    r"(?:(?P<years>\d+)Y)?"
+    r"(?:(?P<months>\d+)M)?"
+    r"(?:(?P<weeks>\d+(?:\.\d+)?)W)?"
+    r"(?:(?P<days>\d+(?:\.\d+)?)D)?"
+    r"(?:T(?=\d)(?:(?P<hours>\d+(?:\.\d+)?)H)?(?:(?P<minutes>\d+(?:\.\d+)?)M)?(?:(?P<seconds>\d+(?:\.\d+)?)S)?)?$",
     re.IGNORECASE,
 )
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+# Match real HTML tags/comments only so escaped comparisons like "&lt;1/4 inch ... &gt;165" are preserved.
+_HTML_TAG_RE = re.compile(r"<!--.*?-->|</?[A-Za-z][^>]*>", re.DOTALL)
 _HTML_COMMENT_WRAPPER_RE = re.compile(r"^\s*(?:<!--|/\*<!\[CDATA\[\*/)\s*|\s*(?:-->|/\*\]\]>\*/)\s*$")
 _UNICODE_FRAC_CHARS = "".join(UNICODE_FRACTIONS.keys())
 _YIELD_NUM_RE = re.compile(
@@ -85,10 +92,10 @@ class _JsonLdScriptExtractor(HTMLParser):
 
 
 def _sanitize_text(value: str) -> str:
-    """Decode HTML entities, strip HTML tags, and normalize whitespace."""
-    unescaped = html.unescape(value).replace("\xa0", " ")
-    without_tags = _HTML_TAG_RE.sub(" ", unescaped)
-    return re.sub(r"\s+", " ", html.unescape(without_tags)).strip()
+    """Strip HTML tags, then decode HTML entities and normalize whitespace."""
+    without_tags = _HTML_TAG_RE.sub(" ", value)
+    unescaped = html.unescape(without_tags).replace("\xa0", " ")
+    return re.sub(r"\s+", " ", unescaped).strip()
 
 
 def _matches_schema_type(node: JsonObject, target: str) -> bool:
@@ -138,7 +145,7 @@ def _find_recipe_node(payload: object) -> JsonObject | None:
 
 
 def parse_iso_duration_minutes(value: object) -> int | None:
-    """Parse an ISO-8601 duration (e.g. ``PT15M``, ``PT1H30M``, ``P0DT45M``) into integer minutes."""
+    """Parse an ISO-8601 duration (e.g. ``PT15M``, ``PT1H30M``, ``P0DT45M``, ``P0Y0M0DT30M``) to minutes."""
     if not isinstance(value, str):
         return None
     cleaned = value.strip()
@@ -148,14 +155,21 @@ def parse_iso_duration_minutes(value: object) -> int | None:
     if match is None:
         return None
 
+    years = match.group("years")
+    months = match.group("months")
+    weeks = match.group("weeks")
     days = match.group("days")
     hours = match.group("hours")
     minutes = match.group("minutes")
     seconds = match.group("seconds")
-    if days is None and hours is None and minutes is None and seconds is None:
+    if all(part is None for part in (years, months, weeks, days, hours, minutes, seconds)):
+        return None
+    if (years is not None and int(years) != 0) or (months is not None and int(months) != 0):
         return None
 
     total_minutes = 0.0
+    if weeks is not None:
+        total_minutes += float(weeks) * 7.0 * 24.0 * 60.0
     if days is not None:
         total_minutes += float(days) * 24.0 * 60.0
     if hours is not None:
@@ -197,9 +211,7 @@ def _parse_numeric_yield_str(text: str) -> int | float | None:
 
 def parse_recipe_yield(value: object, *, warnings: list[str] | None = None) -> int | float | None:
     """Parse ``recipeYield`` (int, float, str, or list) into a positive serving count."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value if value > 0 else None
@@ -246,11 +258,14 @@ def _flatten_instruction_node(node: object, *, section_prefix: str | None = None
         return []
 
     obj = cast(JsonObject, node)
-    if _matches_schema_type(obj, "HowToSection") or "itemListElement" in obj:
+    is_section = _matches_schema_type(obj, "HowToSection")
+    if is_section or "itemListElement" in obj:
         raw_name = obj.get("name")
         section_name = _sanitize_text(raw_name) if isinstance(raw_name, str) else ""
-        effective_prefix = section_name or section_prefix
-        return _flatten_instruction_node(obj.get("itemListElement"), section_prefix=effective_prefix)
+        effective_prefix = section_name or section_prefix if is_section else section_prefix
+        nested_steps = _flatten_instruction_node(obj.get("itemListElement"), section_prefix=effective_prefix)
+        if nested_steps or is_section:
+            return nested_steps
 
     text_val = obj.get("text")
     name_val = obj.get("name")
@@ -350,7 +365,14 @@ def extract_recipe_from_html(
         sanitized_line = _sanitize_text(raw_line)
         if not sanitized_line:
             continue
-        ingredients.append(parse_ingredient(sanitized_line, warnings=warnings))
+        try:
+            ingredients.append(parse_ingredient(sanitized_line, warnings=warnings))
+        except ValueError as exc:
+            raise VirtualChefError(
+                ErrorCode.SCHEMA_ERROR,
+                f"Failed to parse recipe ingredient {sanitized_line!r}: {exc}",
+                url=source_url,
+            ) from exc
 
     instructions = parse_instructions(recipe_node.get("recipeInstructions"))
     metadata_text = _collect_metadata_text(recipe_node)
@@ -383,17 +405,28 @@ def fetch_html(
     client: httpx.Client | None = None,
 ) -> str:
     """Fetch HTML from ``url`` with descriptive User-Agent, redirects, and content-type check."""
+    try:
+        validated_url = validate_http_url(url)
+    except ValueError as exc:
+        raise VirtualChefError(ErrorCode.INVALID_INPUT, str(exc), url=url) from exc
+
     headers = {
         "User-Agent": DEFAULT_USER_AGENT,
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
     }
     try:
         if client is not None:
-            response = client.get(url, headers=headers, timeout=timeout, follow_redirects=True)
+            response = client.get(validated_url, headers=headers, timeout=timeout, follow_redirects=True)
         else:
             with httpx.Client(headers=headers, timeout=timeout, follow_redirects=True) as managed_client:
-                response = managed_client.get(url)
+                response = managed_client.get(validated_url)
         response.raise_for_status()
+    except httpx.InvalidURL as exc:
+        raise VirtualChefError(
+            ErrorCode.INVALID_INPUT,
+            f"Invalid URL: {exc}",
+            url=url,
+        ) from exc
     except httpx.TimeoutException as exc:
         raise VirtualChefError(
             ErrorCode.TIMEOUT,

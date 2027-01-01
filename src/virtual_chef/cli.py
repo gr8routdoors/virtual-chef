@@ -6,14 +6,21 @@ import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import NoReturn
 
 from virtual_chef.jsonld_parser import ingest_recipe
-from virtual_chef.models import ErrorCode, ErrorPayload, VirtualChefError
+from virtual_chef.models import ErrorCode, ErrorPayload, VirtualChefError, validate_http_url
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that raises structured VirtualChefError instead of printing plain text."""
+
+    def error(self, message: str) -> NoReturn:
+        raise VirtualChefError(ErrorCode.INVALID_INPUT, message)
+
+
+def _build_parser() -> _JsonArgumentParser:
+    parser = _JsonArgumentParser(
         prog="virtual-chef",
         description="Deterministic recipe ingestion and meal-prep shopping diff CLI.",
     )
@@ -41,15 +48,10 @@ def _emit_error(payload: ErrorPayload) -> None:
 
 
 def _validate_url(url: str) -> str:
-    stripped = url.strip()
-    parsed = urlparse(stripped)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise VirtualChefError(
-            ErrorCode.INVALID_INPUT,
-            f"Invalid HTTP(S) URL: {url!r}",
-            url=url,
-        )
-    return stripped
+    try:
+        return validate_http_url(url)
+    except ValueError as exc:
+        raise VirtualChefError(ErrorCode.INVALID_INPUT, str(exc), url=url) from exc
 
 
 def _run_ingest(url: str, html_file: Path | None) -> int:
@@ -58,7 +60,7 @@ def _run_ingest(url: str, html_file: Path | None) -> int:
     if html_file is not None:
         try:
             html_text = html_file.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise VirtualChefError(
                 ErrorCode.INVALID_INPUT,
                 f"Failed to read HTML file {str(html_file)!r}: {exc}",
@@ -73,9 +75,9 @@ def _run_ingest(url: str, html_file: Path | None) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``virtual-chef`` CLI."""
     parser = _build_parser()
-    args = parser.parse_args(argv)
 
     try:
+        args = parser.parse_args(argv)
         if args.command == "ingest":
             return _run_ingest(url=args.url, html_file=args.html_file)
         raise VirtualChefError(ErrorCode.INVALID_INPUT, f"Unsupported command: {args.command!r}")
