@@ -47,14 +47,14 @@ METRIC_UNITS: frozenset[str] = frozenset({"ml", "l", "g", "kg"})
 US_UNITS: frozenset[str] = frozenset({"tsp", "tbsp", "fl_oz", "cup", "oz", "lb"})
 COUNT_UNITS: frozenset[str] = frozenset({"clove", "piece", "whole", "can", "bunch", "stalk", "sprig", "pinch"})
 
-_CASE_SENSITIVE_ALIASES: dict[str, str] = {
+CASE_SENSITIVE_UNIT_ALIASES: dict[str, str] = {
     "t": "tsp",
     "t.": "tsp",
     "T": "tbsp",
     "T.": "tbsp",
 }
 
-_UNIT_ALIASES: dict[str, str] = {
+UNIT_ALIASES: dict[str, str] = {
     "tsp": "tsp",
     "tsp.": "tsp",
     "tsps": "tsp",
@@ -176,11 +176,11 @@ def normalize_unit(unit: str | None) -> str | None:
     stripped = re.sub(r"\s+", " ", unit).strip()
     if not stripped:
         return None
-    if stripped in _CASE_SENSITIVE_ALIASES:
-        return _CASE_SENSITIVE_ALIASES[stripped]
+    if stripped in CASE_SENSITIVE_UNIT_ALIASES:
+        return CASE_SENSITIVE_UNIT_ALIASES[stripped]
     lowered = stripped.lower()
-    if lowered in _UNIT_ALIASES:
-        return _UNIT_ALIASES[lowered]
+    if lowered in UNIT_ALIASES:
+        return UNIT_ALIASES[lowered]
     return lowered
 
 
@@ -244,7 +244,10 @@ def format_quantity(quantity: float) -> str:
     formatted = f"{rounded:.2f}".rstrip("0").rstrip(".")
     if formatted and formatted != "0":
         return formatted
-    return f"{rounded:.4f}".rstrip("0").rstrip(".")
+    finer = f"{rounded:.4f}".rstrip("0").rstrip(".")
+    if finer and finer != "0":
+        return finer
+    return f"{rounded:g}"
 
 
 def _select_volume_display(total_ml: float, contributing_units: set[str]) -> tuple[float, str]:

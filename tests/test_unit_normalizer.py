@@ -217,6 +217,7 @@ class TestMergingAndFormatting:
             (1 / 3, "0.33"),
             (2 / 3, "0.67"),
             (0.001, "0.001"),
+            (0.00001, "1e-05"),
         ],
     )
     def test_format_quantity(self, qty: float, expected: str) -> None:

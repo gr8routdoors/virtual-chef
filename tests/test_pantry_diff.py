@@ -21,7 +21,7 @@ from virtual_chef.models import (
     PlanSelection,
     Recipe,
 )
-from virtual_chef.pantry_diff import compute_plan_diff, format_display
+from virtual_chef.pantry_diff import compute_plan_diff, format_display, match_pantry_item
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -360,9 +360,37 @@ class TestPantrySubtractionGuards:
         assert len(output.items) == 1
         assert output.items[0].name == "garlic"
 
+    def test_match_pantry_item_normalizes_direct_library_calls(self) -> None:
+        lookup = {"olive oil": "olive oil", "salt": "salt"}
+        assert match_pantry_item("  Extra Virgin Olive Oil  ", lookup) == "olive oil"
+        assert match_pantry_item("Kosher Salt", lookup) == "salt"
+        assert match_pantry_item("Salted Butter", lookup) is None
+        assert match_pantry_item("   ", lookup) is None
+
 
 class TestDisplayAndCanonicalAisleSort:
     """Verify Section 5.6 display formatting and canonical aisle ordering."""
+
+    def test_omitted_aisle_plural_ingredients_classify_before_singularization(self) -> None:
+        recipe = _make_recipe(
+            "Pantry Chili",
+            [
+                Ingredient(raw="1 can diced tomatoes", quantity=1.0, unit="can", name="diced tomatoes"),
+                Ingredient(raw="1 can chickpeas", quantity=1.0, unit="can", name="chickpeas"),
+                Ingredient(raw="1 can black beans", quantity=1.0, unit="can", name="black beans"),
+                Ingredient(raw="1/2 cup sliced almonds", quantity=0.5, unit="cup", name="sliced almonds"),
+                Ingredient(raw="1 tsp red pepper flakes", quantity=1.0, unit="tsp", name="red pepper flakes"),
+            ],
+        )
+        output = compute_plan_diff(PlanDiffInput(selections=[PlanSelection(recipe=recipe)]))
+        by_name = {item.name: item.aisle for item in output.items}
+        assert by_name == {
+            "diced tomato": Aisle.CANNED_JARRED,
+            "chickpea": Aisle.CANNED_JARRED,
+            "black bean": Aisle.CANNED_JARRED,
+            "sliced almond": Aisle.GRAINS_DRY_GOODS,
+            "red pepper flake": Aisle.SPICES_OILS,
+        }
 
     def test_format_display_all_variants(self) -> None:
         assert format_display("boneless skinless chicken thighs", 2.25, "lb") == (

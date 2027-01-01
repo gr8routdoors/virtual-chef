@@ -74,11 +74,21 @@ type _BucketKey = tuple[str, str | None, str | None]
 @dataclass(frozen=True, slots=True)
 class _ScaledIngredient:
     name: str
+    raw_name: str
     quantity: float | None
     unit: str | None
     aisle: Aisle
     notes: str | None
     source: str
+
+
+def _classify_ingredient_aisle(explicit_aisle: Aisle, raw_name: str, canonical_name: str) -> Aisle:
+    if explicit_aisle != Aisle.OTHER:
+        return explicit_aisle
+    by_raw = classify_aisle(raw_name)
+    if by_raw != Aisle.OTHER:
+        return by_raw
+    return classify_aisle(canonical_name)
 
 
 def _extract_container_size(notes: str | None) -> str | None:
@@ -121,10 +131,13 @@ def match_pantry_item(canonical_name: str, pantry_lookup: dict[str, str]) -> str
     Matches only via exact normalized match OR stripping allowlisted leading
     culinary-modifier prefixes. Never performs unrestricted substring matching.
     """
-    if canonical_name in pantry_lookup:
-        return pantry_lookup[canonical_name]
+    normalized = normalize_ingredient_name(canonical_name)
+    if not normalized:
+        return None
+    if normalized in pantry_lookup:
+        return pantry_lookup[normalized]
 
-    candidate = canonical_name
+    candidate = normalized
     while True:
         stripped_any = False
         for prefix in _ORDERED_PANTRY_PREFIXES:
@@ -160,10 +173,11 @@ def _scale_selection(selection: PlanSelection, warnings: list[str]) -> list[_Sca
             continue
         canonical_unit = normalize_unit(ingredient.unit)
         scaled_qty = ingredient.quantity * factor if ingredient.quantity is not None else None
-        aisle = ingredient.aisle if ingredient.aisle != Aisle.OTHER else classify_aisle(canonical_name)
+        aisle = _classify_ingredient_aisle(ingredient.aisle, ingredient.name, canonical_name)
         scaled.append(
             _ScaledIngredient(
                 name=canonical_name,
+                raw_name=ingredient.name,
                 quantity=scaled_qty,
                 unit=canonical_unit if scaled_qty is not None else None,
                 aisle=aisle,
@@ -212,6 +226,10 @@ def _resolve_aisle(canonical_name: str, entries: list[_ScaledIngredient]) -> Ais
     for entry in entries:
         if entry.aisle != Aisle.OTHER:
             return entry.aisle
+    for entry in entries:
+        by_raw = classify_aisle(entry.raw_name)
+        if by_raw != Aisle.OTHER:
+            return by_raw
     return classify_aisle(canonical_name)
 
 

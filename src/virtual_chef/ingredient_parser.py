@@ -8,6 +8,7 @@ from fractions import Fraction
 
 from virtual_chef.aisle_classifier import classify_aisle
 from virtual_chef.models import Ingredient
+from virtual_chef.unit_normalizer import CASE_SENSITIVE_UNIT_ALIASES, UNIT_ALIASES
 
 UNICODE_FRACTIONS: dict[str, tuple[int, int]] = {
     "¼": (1, 4),
@@ -59,80 +60,6 @@ _HTML_TAG_RE = re.compile(r"<!--.*?-->|</?[A-Za-z][^>]*>", re.DOTALL)
 _MULTIWORD_UNITS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^(?:fluid\s+ounces?|fluid\s+oz\.?|fl\.?\s*oz\.?|fl_oz)(?=\s|$)", re.IGNORECASE), "fl_oz"),
 )
-
-# Case-sensitive unit abbreviations (Section 5.3: t. -> tsp, T. -> tbsp).
-_CASE_SENSITIVE_UNITS: dict[str, str] = {
-    "t": "tsp",
-    "t.": "tsp",
-    "T": "tbsp",
-    "T.": "tbsp",
-}
-
-# Case-insensitive canonical unit lookup matching Section 5.3 tokens.
-_UNIT_ALIASES: dict[str, str] = {
-    "tsp": "tsp",
-    "tsp.": "tsp",
-    "tsps": "tsp",
-    "teaspoon": "tsp",
-    "teaspoons": "tsp",
-    "tbsp": "tbsp",
-    "tbsp.": "tbsp",
-    "tbsps": "tbsp",
-    "tbs": "tbsp",
-    "tbs.": "tbsp",
-    "tablespoon": "tbsp",
-    "tablespoons": "tbsp",
-    "fl_oz": "fl_oz",
-    "cup": "cup",
-    "cups": "cup",
-    "c": "cup",
-    "c.": "cup",
-    "ml": "ml",
-    "ml.": "ml",
-    "milliliter": "ml",
-    "milliliters": "ml",
-    "millilitre": "ml",
-    "millilitres": "ml",
-    "l": "l",
-    "l.": "l",
-    "liter": "l",
-    "liters": "l",
-    "litre": "l",
-    "litres": "l",
-    "oz": "oz",
-    "oz.": "oz",
-    "ounce": "oz",
-    "ounces": "oz",
-    "lb": "lb",
-    "lb.": "lb",
-    "lbs": "lb",
-    "lbs.": "lb",
-    "pound": "lb",
-    "pounds": "lb",
-    "g": "g",
-    "g.": "g",
-    "gram": "g",
-    "grams": "g",
-    "kg": "kg",
-    "kg.": "kg",
-    "kilogram": "kg",
-    "kilograms": "kg",
-    "clove": "clove",
-    "cloves": "clove",
-    "piece": "piece",
-    "pieces": "piece",
-    "whole": "whole",
-    "can": "can",
-    "cans": "can",
-    "bunch": "bunch",
-    "bunches": "bunch",
-    "stalk": "stalk",
-    "stalks": "stalk",
-    "sprig": "sprig",
-    "sprigs": "sprig",
-    "pinch": "pinch",
-    "pinches": "pinch",
-}
 
 # Following words where leading "whole" is an ingredient modifier, not a count unit
 # (e.g. "2 whole wheat tortillas", "2 whole grain buns").
@@ -397,9 +324,9 @@ def _extract_unit(text: str) -> tuple[str | None, str]:
         return None, text
 
     token = token_match.group(1)
-    canonical = _CASE_SENSITIVE_UNITS.get(token)
+    canonical = CASE_SENSITIVE_UNIT_ALIASES.get(token)
     if canonical is None:
-        canonical = _UNIT_ALIASES.get(token.lower())
+        canonical = UNIT_ALIASES.get(token.lower())
     if canonical is None:
         return None, text
 
