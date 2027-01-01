@@ -171,6 +171,15 @@ class PantryItem(BaseModel):
     item: str = Field(min_length=1)
     aisle: Aisle | None = None
 
+    @field_validator("item")
+    @classmethod
+    def _validate_item(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            msg = "Pantry item cannot be blank"
+            raise ValueError(msg)
+        return stripped
+
 
 class PlanDiffInput(BaseModel):
     """Input contract for plan-diff."""
