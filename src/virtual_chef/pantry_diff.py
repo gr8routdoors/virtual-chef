@@ -18,6 +18,9 @@ from virtual_chef.models import (
     ShoppingItem,
 )
 from virtual_chef.unit_normalizer import (
+    US_UNITS,
+    VOLUME_TO_ML,
+    WEIGHT_TO_G,
     MeasuredQuantity,
     UnitDimension,
     format_quantity,
@@ -190,6 +193,8 @@ def _build_pantry_stocks(plan_input: PlanDiffInput) -> dict[str, _PantryStock]:
         if entry.quantity is None:
             stock.is_binary = True
             continue
+        if entry.quantity <= 0:
+            continue
 
         canon_unit = normalize_unit(entry.unit)
         base_amount, dimension = to_base_amount(entry.quantity, canon_unit)
@@ -210,7 +215,7 @@ def _build_pantry_stocks(plan_input: PlanDiffInput) -> dict[str, _PantryStock]:
                     original_label=lot_label,
                 )
             )
-    return stocks
+    return {key: stock for key, stock in stocks.items() if stock.is_binary or stock.lots}
 
 
 def _format_pantry_lots(lots: list[_PantryLot]) -> str:
@@ -296,6 +301,31 @@ def _resolve_aisle(canonical_name: str, entries: list[_ScaledIngredient]) -> Ais
     return classify_aisle(canonical_name)
 
 
+def _shortage_display_units(
+    shortage_base: float,
+    dimension: UnitDimension,
+    contributing_units: set[str],
+    pantry_unit: str | None,
+) -> set[str]:
+    display_units = set(contributing_units)
+    if pantry_unit in US_UNITS and contributing_units.issubset(US_UNITS):
+        display_units.add(pantry_unit)
+    # Step down tiny remainders (< 0.25 cup or < 0.25 lb) so sub-teaspoon/ounce shortages stay readable.
+    if (
+        dimension == UnitDimension.VOLUME
+        and display_units == {"cup"}
+        and shortage_base < 0.25 * VOLUME_TO_ML["cup"] * (1.0 - _COVERAGE_REL_EPS)
+    ):
+        return set()
+    if (
+        dimension == UnitDimension.WEIGHT
+        and display_units == {"lb"}
+        and shortage_base < 0.25 * WEIGHT_TO_G["lb"] * (1.0 - _COVERAGE_REL_EPS)
+    ):
+        return set()
+    return display_units
+
+
 def _subtract_quantified_pantry_bucket(
     canonical_name: str,
     bucket_key: _BucketKey,
@@ -306,12 +336,14 @@ def _subtract_quantified_pantry_bucket(
 ) -> ShoppingItem | None:
     sources = _dedupe_preserve_order([entry.source for entry in bucket_entries])
     aisle = _resolve_aisle(canonical_name, bucket_entries)
+    has_remaining_stock = any(lot.remaining_base > 0 for lot in stock.lots)
 
     if bucket_key[0] == "unquantified":
-        warnings.append(
-            f"Cannot subtract quantified pantry item '{stock.label}' ({_format_pantry_lots(stock.lots)}) "
-            f"from unquantified '{canonical_name}'; keeping in shopping list"
-        )
+        if has_remaining_stock:
+            warnings.append(
+                f"Cannot subtract quantified pantry item '{stock.label}' ({_format_pantry_lots(stock.lots)}) "
+                f"from unquantified '{canonical_name}'; keeping in shopping list"
+            )
         return ShoppingItem(
             name=canonical_name,
             quantity=None,
@@ -339,11 +371,12 @@ def _subtract_quantified_pantry_bucket(
 
     compatible_lot = next((lot for lot in stock.lots if units_are_compatible(lot.unit, first_unit)), None)
     if compatible_lot is None:
-        warnings.append(
-            f"Cannot subtract pantry item '{stock.label}' ({_format_pantry_lots(stock.lots)}) from "
-            f"'{canonical_name}' ({_describe_bucket(bucket_key, bucket_entries)}): incompatible unit dimensions; "
-            "keeping full amount in shopping list"
-        )
+        if has_remaining_stock:
+            warnings.append(
+                f"Cannot subtract pantry item '{stock.label}' ({_format_pantry_lots(stock.lots)}) from "
+                f"'{canonical_name}' ({_describe_bucket(bucket_key, bucket_entries)}): incompatible unit dimensions; "
+                "keeping full amount in shopping list"
+            )
         merged = from_base_amount(
             needed_base,
             dimension,
@@ -367,10 +400,15 @@ def _subtract_quantified_pantry_bucket(
 
     shortage_base = needed_base - available
     compatible_lot.remaining_base = 0.0
+    display_units = (
+        _shortage_display_units(shortage_base, dimension, contributing_units, compatible_lot.unit)
+        if available > 0
+        else contributing_units
+    )
     net = from_base_amount(
         shortage_base,
         dimension,
-        contributing_units=contributing_units,
+        contributing_units=display_units,
         count_unit=first_unit,
     )
     return ShoppingItem(
@@ -461,9 +499,12 @@ def compute_plan_diff(plan_input: PlanDiffInput) -> PlanDiffOutput:
     items: list[ShoppingItem] = []
     excluded_groups: dict[tuple[str, str], list[str]] = defaultdict(list)
 
-    for canonical_name in sorted(grouped_entries):
+    matched_keys = {name: _find_matching_pantry_key(name, pantry_stocks) for name in grouped_entries}
+    ordered_names = sorted(grouped_entries, key=lambda name: (0 if matched_keys[name] == name else 1, name))
+
+    for canonical_name in ordered_names:
         entries = grouped_entries[canonical_name]
-        matched_key = _find_matching_pantry_key(canonical_name, pantry_stocks)
+        matched_key = matched_keys[canonical_name]
         stock = pantry_stocks[matched_key] if matched_key is not None else None
         items.extend(_merge_name_group(canonical_name, entries, stock, warnings, excluded_groups))
 

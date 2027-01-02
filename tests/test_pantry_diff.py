@@ -529,7 +529,7 @@ class TestQuantifiedPantrySubtraction:
             ("whole wheat pasta", "whole wheat pasta", ["Simple Pasta"]),
         ]
 
-    def test_shared_quantified_pantry_budget_not_double_counted(self) -> None:
+    def test_shared_quantified_pantry_budget_prioritizes_exact_match_before_prefix(self) -> None:
         r1 = _make_recipe(
             "Salad",
             [Ingredient(raw="3 tbsp extra virgin olive oil", quantity=3.0, unit="tbsp", name="extra virgin olive oil")],
@@ -544,14 +544,65 @@ class TestQuantifiedPantrySubtraction:
             PlanDiffInput(selections=[PlanSelection(recipe=r1), PlanSelection(recipe=r2)], pantry_in_stock=pantry)
         )
         assert output.warnings == []
-        # 4 tbsp covers "extra virgin olive oil" (3 tbsp), leaving 1 tbsp to reduce "olive oil" (3 tbsp -> 2 tbsp)
-        assert [(ex.name, ex.matched_pantry_item) for ex in output.excluded_pantry] == [
-            ("extra virgin olive oil", "olive oil")
-        ]
+        # Exact match "olive oil" (3 tbsp) is satisfied first, leaving 1 tbsp for prefix match "extra virgin olive oil"
+        assert [(ex.name, ex.matched_pantry_item) for ex in output.excluded_pantry] == [("olive oil", "olive oil")]
         assert len(output.items) == 1
-        assert output.items[0].name == "olive oil"
+        assert output.items[0].name == "extra virgin olive oil"
         assert output.items[0].quantity == pytest.approx(2.0)
         assert output.items[0].unit == "tbsp"
+
+    def test_zero_quantity_pantry_items_do_not_emit_spurious_mismatch_warnings(self) -> None:
+        recipe = _make_recipe(
+            "Grain Bowl",
+            [
+                Ingredient(raw="2 cups quinoa", quantity=2.0, unit="cup", name="quinoa"),
+                Ingredient(raw="1 cup brown rice", quantity=1.0, unit="cup", name="brown rice"),
+            ],
+        )
+        pantry = [
+            PantryItem(item="quinoa", aisle=Aisle.GRAINS_DRY_GOODS, quantity=0.0, unit=None),
+            PantryItem(item="brown rice", aisle=Aisle.GRAINS_DRY_GOODS, quantity=0.0, unit="oz"),
+        ]
+        output = compute_plan_diff(PlanDiffInput(selections=[PlanSelection(recipe=recipe)], pantry_in_stock=pantry))
+        assert output.warnings == []
+        assert output.excluded_pantry == []
+        by_name = {item.name: item for item in output.items}
+        assert by_name["quinoa"].quantity == pytest.approx(2.0)
+        assert by_name["quinoa"].unit == "cup"
+        assert by_name["brown rice"].quantity == pytest.approx(1.0)
+        assert by_name["brown rice"].unit == "cup"
+
+    def test_small_us_subtraction_remainders_step_down_to_readable_units(self) -> None:
+        recipe = _make_recipe(
+            "Precision Soup",
+            [
+                Ingredient(raw="1 cup chicken broth", quantity=1.0, unit="cup", name="chicken broth"),
+                Ingredient(raw="1 cup vegetable broth", quantity=1.0, unit="cup", name="vegetable broth"),
+                Ingredient(raw="1 lb chicken breast", quantity=1.0, unit="lb", name="chicken breast"),
+                Ingredient(raw="1 cup quinoa", quantity=1.0, unit="cup", name="quinoa"),
+            ],
+        )
+        pantry = [
+            # 1 cup (236.588 ml) - 15.99 tbsp (236.4409 ml) -> ~0.03 tsp (not 0.0006 cup)
+            PantryItem(item="chicken broth", aisle=Aisle.CANNED_JARRED, quantity=15.99, unit="tbsp"),
+            # 1 cup - 14 tbsp -> 2 tbsp
+            PantryItem(item="vegetable broth", aisle=Aisle.CANNED_JARRED, quantity=14.0, unit="tbsp"),
+            # 1 lb - 14 oz -> 2 oz
+            PantryItem(item="chicken breast", aisle=Aisle.PROTEIN, quantity=14.0, unit="oz"),
+            # 1 cup - 0.5 cup -> stays 0.5 cup
+            PantryItem(item="quinoa", aisle=Aisle.GRAINS_DRY_GOODS, quantity=0.5, unit="cup"),
+        ]
+        output = compute_plan_diff(PlanDiffInput(selections=[PlanSelection(recipe=recipe)], pantry_in_stock=pantry))
+        assert output.warnings == []
+        by_name = {item.name: item for item in output.items}
+        assert by_name["chicken broth"].unit == "tsp"
+        assert by_name["chicken broth"].quantity == pytest.approx(0.03)
+        assert by_name["vegetable broth"].unit == "tbsp"
+        assert by_name["vegetable broth"].quantity == pytest.approx(2.0)
+        assert by_name["chicken breast"].unit == "oz"
+        assert by_name["chicken breast"].quantity == pytest.approx(2.0)
+        assert by_name["quinoa"].unit == "cup"
+        assert by_name["quinoa"].quantity == pytest.approx(0.5)
 
     def test_dimension_mismatch_keeps_item_and_emits_warning(self) -> None:
         recipe = _make_recipe(
