@@ -143,7 +143,7 @@ def format_display(name: str, quantity: float | None, unit: str | None) -> str:
     return title_name
 
 
-def _find_matching_pantry_key(canonical_name: str, pantry_map: Mapping[str, _T]) -> str | None:
+def find_matching_pantry_key(canonical_name: str, pantry_map: Mapping[str, _T]) -> str | None:
     """Locate a matching normalized key via exact match or allowlisted culinary-modifier prefixes only."""
     normalized = normalize_ingredient_name(canonical_name)
     if not normalized:
@@ -174,7 +174,7 @@ def match_pantry_item(canonical_name: str, pantry_lookup: dict[str, str]) -> str
     Matches only via exact normalized match OR stripping allowlisted leading
     culinary-modifier prefixes. Never performs unrestricted substring matching.
     """
-    matched_key = _find_matching_pantry_key(canonical_name, pantry_lookup)
+    matched_key = find_matching_pantry_key(canonical_name, pantry_lookup)
     return pantry_lookup[matched_key] if matched_key is not None else None
 
 
@@ -499,7 +499,7 @@ def compute_plan_diff(plan_input: PlanDiffInput) -> PlanDiffOutput:
     items: list[ShoppingItem] = []
     excluded_groups: dict[tuple[str, str], list[str]] = defaultdict(list)
 
-    matched_keys = {name: _find_matching_pantry_key(name, pantry_stocks) for name in grouped_entries}
+    matched_keys = {name: find_matching_pantry_key(name, pantry_stocks) for name in grouped_entries}
     ordered_names = sorted(grouped_entries, key=lambda name: (0 if matched_keys[name] == name else 1, name))
 
     for canonical_name in ordered_names:

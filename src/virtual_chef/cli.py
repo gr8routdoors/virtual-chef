@@ -12,7 +12,15 @@ from typing import NoReturn
 from pydantic import ValidationError
 
 from virtual_chef.jsonld_parser import ingest_recipe
-from virtual_chef.models import ErrorCode, ErrorPayload, PlanDiffInput, VirtualChefError, validate_http_url
+from virtual_chef.models import (
+    ErrorCode,
+    ErrorPayload,
+    PantryApplyInput,
+    PlanDiffInput,
+    VirtualChefError,
+    validate_http_url,
+)
+from virtual_chef.pantry_apply import apply_pantry_update
 from virtual_chef.pantry_diff import compute_plan_diff
 
 
@@ -56,6 +64,18 @@ def _build_parser() -> _JsonArgumentParser:
         default=None,
         help="Optional path to PlanDiffInput JSON file (reads from stdin when omitted).",
     )
+
+    pantry_apply_parser = subparsers.add_parser(
+        "pantry-apply",
+        help="Deterministically apply restock deltas or recipe consumption to Pantry rows.",
+    )
+    pantry_apply_parser.add_argument(
+        "--input",
+        dest="input_file",
+        type=Path,
+        default=None,
+        help="Optional path to PantryApplyInput JSON file (reads from stdin when omitted).",
+    )
     return parser
 
 
@@ -88,37 +108,50 @@ def _run_ingest(url: str, html_file: Path | None) -> int:
     return 0
 
 
-def _read_plan_diff_text(input_file: Path | None) -> str:
+def _read_json_input(input_file: Path | None, *, command: str) -> object:
     if input_file is not None:
         try:
-            return input_file.read_text(encoding="utf-8")
+            raw_text = input_file.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise VirtualChefError(
                 ErrorCode.INVALID_INPUT,
                 f"Failed to read input file {str(input_file)!r}: {exc}",
             ) from exc
-    try:
-        return sys.stdin.read()
-    except (OSError, UnicodeDecodeError) as exc:
-        raise VirtualChefError(ErrorCode.INVALID_INPUT, f"Failed to read stdin: {exc}") from exc
+    else:
+        try:
+            raw_text = sys.stdin.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise VirtualChefError(ErrorCode.INVALID_INPUT, f"Failed to read stdin: {exc}") from exc
 
-
-def _run_plan_diff(input_file: Path | None) -> int:
-    raw_text = _read_plan_diff_text(input_file)
     if not raw_text.strip():
-        raise VirtualChefError(ErrorCode.INVALID_INPUT, "Empty JSON input for plan-diff")
+        raise VirtualChefError(ErrorCode.INVALID_INPUT, f"Empty JSON input for {command}")
 
     try:
-        payload: object = json.loads(raw_text)
+        return json.loads(raw_text)
     except json.JSONDecodeError as exc:
         raise VirtualChefError(ErrorCode.INVALID_INPUT, f"Invalid JSON input: {exc}") from exc
 
+
+def _run_plan_diff(input_file: Path | None) -> int:
+    payload = _read_json_input(input_file, command="plan-diff")
     try:
         plan_input = PlanDiffInput.model_validate(payload)
     except ValidationError as exc:
         raise VirtualChefError(ErrorCode.SCHEMA_ERROR, f"Invalid PlanDiffInput payload: {exc}") from exc
 
     output = compute_plan_diff(plan_input)
+    sys.stdout.write(output.model_dump_json(indent=2) + "\n")
+    return 0
+
+
+def _run_pantry_apply(input_file: Path | None) -> int:
+    payload = _read_json_input(input_file, command="pantry-apply")
+    try:
+        apply_input = PantryApplyInput.model_validate(payload)
+    except ValidationError as exc:
+        raise VirtualChefError(ErrorCode.SCHEMA_ERROR, f"Invalid PantryApplyInput payload: {exc}") from exc
+
+    output = apply_pantry_update(apply_input)
     sys.stdout.write(output.model_dump_json(indent=2) + "\n")
     return 0
 
@@ -133,10 +166,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_ingest(url=args.url, html_file=args.html_file)
         if args.command == "plan-diff":
             return _run_plan_diff(input_file=args.input_file)
+        if args.command == "pantry-apply":
+            return _run_pantry_apply(input_file=args.input_file)
         raise VirtualChefError(ErrorCode.INVALID_INPUT, f"Unsupported command: {args.command!r}")
     except VirtualChefError as exc:
         _emit_error(exc.to_payload())
-        return 1
+        return exc.exit_code
 
 
 if __name__ == "__main__":

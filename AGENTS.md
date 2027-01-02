@@ -9,6 +9,7 @@ Concise developer and agent reference for `virtual-chef`.
 - CLI entry point: `virtual-chef` (`virtual_chef.cli:main`).
   - `virtual-chef ingest <url> [--html-file <path>]` — extracts `schema.org/Recipe` JSON-LD and prints canonical `Recipe` JSON to `stdout` (structured `ErrorPayload` JSON to `stderr` with non-zero exit code on failure).
   - `virtual-chef plan-diff [--input <path>]` — reads `PlanDiffInput` JSON from `--input` or `stdin`, scales servings, merges compatible units, subtracts in-stock pantry staples, and prints aisle-sorted `PlanDiffOutput` JSON to `stdout`.
+  - `virtual-chef pantry-apply [--input <path>]` — reads `PantryApplyInput` JSON (`mode`: `"restock"` or `"consume"`) from `--input` or `stdin` and prints deterministic `PantryApplyOutput` JSON to `stdout` (exit 1 on validation/input errors, exit 2 on domain errors).
 
 ## Commands
 
