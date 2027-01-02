@@ -112,7 +112,10 @@ def _to_clean_float(value: Decimal) -> float:
     return 0.0 if result == 0.0 else result
 
 
-def _index_pantry_rows(rows: list[PantryRow]) -> tuple[list[_RowState], dict[str, _RowState]]:
+def _index_pantry_rows(
+    rows: list[PantryRow],
+    warnings: list[str],
+) -> tuple[list[_RowState], dict[str, _RowState]]:
     states: list[_RowState] = []
     by_norm: dict[str, _RowState] = {}
     seen_ids: set[str] = set()
@@ -129,7 +132,14 @@ def _index_pantry_rows(rows: list[PantryRow]) -> tuple[list[_RowState], dict[str
         state = _RowState(row=row, quantity=qty_dec, unit=row.unit, in_stock=row.in_stock)
         states.append(state)
         norm = normalize_ingredient_name(row.item)
-        if norm and norm not in by_norm:
+        if not norm:
+            continue
+        if norm in by_norm:
+            warnings.append(
+                f"Duplicate normalized pantry item '{row.item}' "
+                f"(id={row.id!r} collides with id={by_norm[norm].row.id!r}); keeping first row"
+            )
+        else:
             by_norm[norm] = state
 
     return states, by_norm
@@ -168,27 +178,9 @@ def _apply_restock_delta(
         return
 
     delta_qty = Decimal(str(delta.quantity))
-    if state.quantity is None:
-        if state.unit is None:
-            state.quantity = delta_qty
-            state.unit = delta_unit
-            state.in_stock = True
-            state.touched = True
-            return
-        row_unit = normalize_pantry_apply_unit(state.unit)
-        if row_unit is None:
-            warnings.append(
-                f"Unsupported or invalid unit {state.unit!r} on pantry row '{row.item}'; leaving quantity unchanged"
-            )
-            return
-        converted = convert_decimal_unit(delta_qty, delta_unit, row_unit)
-        if converted is None:
-            warnings.append(
-                f"Cannot restock '{row.item}' ({delta.unit}) into pantry unit '{state.unit}': "
-                "incompatible unit dimensions; leaving quantity unchanged"
-            )
-            return
-        state.quantity = converted
+    if state.quantity is None and state.unit is None:
+        state.quantity = delta_qty
+        state.unit = delta_unit
         state.in_stock = True
         state.touched = True
         return
@@ -208,14 +200,14 @@ def _apply_restock_delta(
         )
         return
 
-    state.quantity += converted
+    state.quantity = (state.quantity or Decimal(0)) + converted
     state.in_stock = True
     state.touched = True
 
 
 def _run_restock(apply_input: PantryApplyInput) -> PantryApplyOutput:
-    states, by_norm = _index_pantry_rows(apply_input.pantry)
     warnings: list[str] = []
+    states, by_norm = _index_pantry_rows(apply_input.pantry, warnings)
     skipped: list[PantrySkippedItem] = []
     skipped_ids: set[str] = set()
     new_candidates: list[PantryNewCandidate] = []
@@ -226,10 +218,17 @@ def _run_restock(apply_input: PantryApplyInput) -> PantryApplyOutput:
             normalized_unit = normalize_pantry_apply_unit(delta.unit) if delta.unit is not None else None
             if delta.unit is not None and normalized_unit is None:
                 warnings.append(f"Unsupported or invalid unit {delta.unit!r} on unmatched restock item '{delta.item}'")
+            candidate_qty = delta.quantity
+            if candidate_qty is not None and candidate_qty <= 0:
+                warnings.append(
+                    f"Non-positive quantity ({candidate_qty!r}) on unmatched restock item '{delta.item}'; "
+                    "omitting quantity on new candidate"
+                )
+                candidate_qty = None
             new_candidates.append(
                 PantryNewCandidate(
                     item=delta.item,
-                    quantity=delta.quantity,
+                    quantity=candidate_qty,
                     unit=normalized_unit if normalized_unit is not None else delta.unit,
                     aisle=delta.aisle,
                 )
@@ -335,9 +334,9 @@ def _run_consume(apply_input: PantryApplyInput) -> PantryApplyOutput:
             exit_code=1,
         )
 
-    states, by_norm = _index_pantry_rows(apply_input.pantry)
-    scale_factor = Decimal(str(apply_input.servings_cooked)) / Decimal(str(recipe.servings))
     warnings: list[str] = []
+    states, by_norm = _index_pantry_rows(apply_input.pantry, warnings)
+    scale_factor = Decimal(str(apply_input.servings_cooked)) / Decimal(str(recipe.servings))
     skipped: list[PantrySkippedItem] = []
     skipped_ids: set[str] = set()
 

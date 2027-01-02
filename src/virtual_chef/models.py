@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, TypeAlias
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
@@ -261,7 +261,7 @@ class PlanDiffOutput(BaseModel):
     warnings: list[str] = Field(default_factory=list[str])
 
 
-PantryApplyMode = Literal["restock", "consume"]
+PantryApplyMode: TypeAlias = Literal["restock", "consume"]
 
 
 def _validate_non_blank(value: str, *, field_name: str) -> str:

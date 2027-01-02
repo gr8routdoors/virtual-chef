@@ -327,6 +327,62 @@ class TestRestockMode:
         assert out.applied[0].new_quantity == pytest.approx(32.0)
         assert out.applied[0].unit == "oz"
 
+    def test_restock_unmatched_non_positive_qty_warns_and_clears_candidate_quantity(self) -> None:
+        out = apply_pantry_update(
+            PantryApplyInput(
+                mode="restock",
+                event_key="restock-neg-cand",
+                pantry=[],
+                deltas=[
+                    PantryDelta(item="tahini", quantity=-2.0, unit="oz", aisle="Canned & Jarred"),
+                    PantryDelta(item="farro", quantity=0.0, unit="cup", aisle="Grains & Dry Goods"),
+                ],
+            )
+        )
+        assert out.applied == []
+        assert len(out.warnings) == 2
+        assert any("tahini" in w and "Non-positive" in w for w in out.warnings)
+        assert any("farro" in w and "Non-positive" in w for w in out.warnings)
+        assert [(c.item, c.quantity, c.unit) for c in out.new_candidates] == [
+            ("tahini", None, "oz"),
+            ("farro", None, "cup"),
+        ]
+
+    def test_duplicate_normalized_pantry_item_names_emit_warning_and_keep_first_row(self) -> None:
+        pantry = [
+            PantryRow(
+                id="p1",
+                item="quinoa",
+                aisle="Grains & Dry Goods",
+                track_qty=True,
+                quantity=1.0,
+                unit="cup",
+                in_stock=True,
+            ),
+            PantryRow(
+                id="p2",
+                item="Quinoa",
+                aisle="Grains & Dry Goods",
+                track_qty=True,
+                quantity=5.0,
+                unit="cup",
+                in_stock=True,
+            ),
+        ]
+        out = apply_pantry_update(
+            PantryApplyInput(
+                mode="restock",
+                event_key="restock-dup-name",
+                pantry=pantry,
+                deltas=[PantryDelta(item="quinoa", quantity=2.0, unit="cup", aisle="Grains & Dry Goods")],
+            )
+        )
+        assert len(out.warnings) == 1
+        assert "p2" in out.warnings[0] and "p1" in out.warnings[0]
+        assert len(out.applied) == 1
+        assert out.applied[0].id == "p1"
+        assert out.applied[0].new_quantity == pytest.approx(3.0)
+
 
 class TestConsumeMode:
     """Verify consume scaling, epsilon clamp, duplicate lines, binary skip, mismatches, and hard fails."""
