@@ -51,6 +51,7 @@ uv run pytest
 ```bash
 uv run virtual-chef ingest https://downshiftology.com/recipes/greek-sheet-pan-chicken/ --html-file tests/fixtures/downshiftology.html
 uv run virtual-chef plan-diff --input plan.json
+uv run virtual-chef pantry-apply --input pantry_apply.json
 ```
 
 ## Conventions

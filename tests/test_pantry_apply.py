@@ -809,3 +809,277 @@ class TestCliPantryApply:
         cap_dom = capsys.readouterr()
         assert code_dom == 2
         assert ErrorPayload.model_validate_json(cap_dom.err).error_code == ErrorCode.DOMAIN_ERROR
+
+
+class TestTrackedSpicesAndAliasesApply:
+    """Verify PR #5 tracked gram spices, volume<->weight conversion, aliases, and guards in pantry-apply."""
+
+    def test_convert_decimal_unit_with_explicit_spice_density(self) -> None:
+        # 1 tsp oregano (1.0 g/tsp) -> 1.0 g; 1 tbsp (3 tsp) -> 3.0 g
+        assert convert_decimal_unit(Decimal(1), "tsp", "g", grams_per_tsp=Decimal("1.0")) == Decimal("1.0")
+        assert convert_decimal_unit(Decimal(1), "tbsp", "g", grams_per_tsp=Decimal("1.0")) == Decimal("3.0")
+        # Reverse: 6.3 g cumin (2.1 g/tsp) -> 3 tsp = 1 tbsp
+        assert convert_decimal_unit(Decimal("6.3"), "g", "tsp", grams_per_tsp=Decimal("2.1")) == Decimal(3)
+        assert convert_decimal_unit(Decimal("6.3"), "g", "tbsp", grams_per_tsp=Decimal("2.1")) == Decimal(1)
+        # Still None without explicit density
+        assert convert_decimal_unit(Decimal(1), "tsp", "g") is None
+
+    def test_consume_gram_tracked_spices_small_amounts_and_depletion_clamp(self) -> None:
+        pantry = [
+            PantryRow(
+                id="p-oregano",
+                item="Oregano",
+                aisle="Spices & Oils",
+                track_qty=True,
+                quantity=3.0,
+                unit="g",
+                in_stock=True,
+                aliases=["dried oregano"],
+            ),
+            PantryRow(
+                id="p-kickn",
+                item="Kick'n Chicken Seasoning",
+                aisle="Spices & Oils",
+                track_qty=True,
+                quantity=20.0,
+                unit="g",
+                in_stock=True,
+                aliases=["kickn chicken"],
+            ),
+            PantryRow(
+                id="p-cumin",
+                item="Cumin",
+                aisle="Spices & Oils",
+                track_qty=True,
+                quantity=25.0,
+                unit="g",
+                in_stock=True,
+                aliases=["ground cumin"],
+            ),
+            PantryRow(
+                id="p-salt",
+                item="Sea Salt",
+                aisle="Spices & Oils",
+                track_qty=True,
+                quantity=150.0,
+                unit="g",
+                in_stock=True,
+                aliases=["salt"],
+            ),
+            PantryRow(
+                id="p-pepper",
+                item="Black Pepper",
+                aisle="Spices & Oils",
+                track_qty=True,
+                quantity=44.0,
+                unit="g",
+                in_stock=True,
+                aliases=["ground black pepper"],
+            ),
+            PantryRow(
+                id="p-vanilla",
+                item="Vanilla Extract",
+                aisle="Spices & Oils",
+                track_qty=True,
+                quantity=1.0,
+                unit="fl oz",
+                in_stock=True,
+            ),
+            PantryRow(
+                id="p-sticks",
+                item="Cinnamon Sticks",
+                aisle="Spices & Oils",
+                track_qty=True,
+                quantity=130.0,
+                unit="g",
+                in_stock=True,
+            ),
+        ]
+        recipe = _make_recipe(
+            "Spiced Roast",
+            [
+                # 1 tbsp = 3 tsp = 3.0 g -> 3.0 - 3.0 = 0.0 g (depleted=True)
+                Ingredient(raw="1 tbsp dried oregano", quantity=1.0, unit="tbsp", name="dried oregano"),
+                # 2 tsp * 3.2 g/tsp = 6.4 g -> 20.0 - 6.4 = 13.6 g
+                Ingredient(raw="2 tsp kickn chicken", quantity=2.0, unit="tsp", name="kickn chicken"),
+                # 1 tsp * 2.1 g/tsp = 2.1 g -> 25.0 - 2.1 = 22.9 g
+                Ingredient(raw="1 tsp ground cumin", quantity=1.0, unit="tsp", name="ground cumin"),
+                # 1 tsp kosher salt matched via Sea Salt alias "salt" -> 6.0 g -> 150.0 - 6.0 = 144.0 g
+                Ingredient(raw="1 tsp kosher salt", quantity=1.0, unit="tsp", name="kosher salt"),
+                # 1 tsp freshly ground black pepper -> 2.3 g -> 44.0 - 2.3 = 41.7 g
+                Ingredient(
+                    raw="1 tsp freshly ground black pepper",
+                    quantity=1.0,
+                    unit="tsp",
+                    name="freshly ground black pepper",
+                ),
+                # 1.5 tsp pure vanilla extract = 0.25 fl oz -> 1.0 - 0.25 = 0.75 fl oz
+                Ingredient(raw="1.5 tsp pure vanilla extract", quantity=1.5, unit="tsp", name="pure vanilla extract"),
+                # Unmapped whole item: warns and leaves unchanged
+                Ingredient(raw="1 tsp cinnamon sticks", quantity=1.0, unit="tsp", name="cinnamon sticks"),
+            ],
+            servings=4,
+        )
+
+        out = apply_pantry_update(
+            PantryApplyInput(
+                mode="consume",
+                event_key="cook-spices-001",
+                pantry=pantry,
+                recipe=recipe,
+                servings_cooked=4.0,
+            )
+        )
+        assert out.skipped == []
+        assert len(out.warnings) == 1
+        assert "Cinnamon Sticks" in out.warnings[0]
+
+        by_id = {row.id: row for row in out.applied}
+        assert set(by_id.keys()) == {"p-oregano", "p-kickn", "p-cumin", "p-salt", "p-pepper", "p-vanilla"}
+
+        assert by_id["p-oregano"].new_quantity == pytest.approx(0.0)
+        assert by_id["p-oregano"].unit == "g"
+        assert by_id["p-oregano"].new_in_stock is False
+        assert by_id["p-oregano"].depleted is True
+
+        assert by_id["p-kickn"].new_quantity == pytest.approx(13.6)
+        assert by_id["p-kickn"].unit == "g"
+        assert by_id["p-kickn"].depleted is False
+
+        assert by_id["p-cumin"].new_quantity == pytest.approx(22.9)
+        assert by_id["p-cumin"].unit == "g"
+
+        assert by_id["p-salt"].new_quantity == pytest.approx(144.0)
+        assert by_id["p-salt"].unit == "g"
+
+        assert by_id["p-pepper"].new_quantity == pytest.approx(41.7)
+        assert by_id["p-pepper"].unit == "g"
+
+        assert by_id["p-vanilla"].new_quantity == pytest.approx(0.75)
+        assert by_id["p-vanilla"].unit == "fl oz"
+
+    def test_consume_small_spice_remainder_above_epsilon_stays_in_stock(self) -> None:
+        pantry = [
+            PantryRow(
+                id="p-oregano",
+                item="Oregano",
+                aisle="Spices & Oils",
+                track_qty=True,
+                quantity=3.0,
+                unit="g",
+                in_stock=True,
+            )
+        ]
+        # 2.5 tsp oregano = 2.5 g -> 0.5 g remaining (> 0.001 g epsilon)
+        recipe = _make_recipe(
+            "Light Herb Dish",
+            [Ingredient(raw="2.5 tsp oregano", quantity=2.5, unit="tsp", name="oregano")],
+            servings=4,
+        )
+        out = apply_pantry_update(
+            PantryApplyInput(mode="consume", event_key="cook-small", pantry=pantry, recipe=recipe, servings_cooked=4.0)
+        )
+        assert out.warnings == []
+        assert len(out.applied) == 1
+        assert out.applied[0].new_quantity == pytest.approx(0.5)
+        assert out.applied[0].new_in_stock is True
+        assert out.applied[0].depleted is False
+
+    def test_restock_with_aliases_cross_dimension_spice_and_nuts_pasta_guards(self) -> None:
+        pantry = [
+            PantryRow(
+                id="p-oregano",
+                item="Oregano",
+                aisle="Spices & Oils",
+                track_qty=True,
+                quantity=3.0,
+                unit="g",
+                in_stock=True,
+                aliases=["dried oregano"],
+            ),
+            PantryRow(
+                id="p-chicken",
+                item="Chicken Breast",
+                aisle="Protein",
+                track_qty=True,
+                quantity=2.0,
+                unit="lb",
+                in_stock=True,
+                aliases=["CHKN BRST, BNLS", "boneless skinless chicken breast"],
+            ),
+            PantryRow(
+                id="p-nuts",
+                item="Mixed Nuts",
+                aisle="Grains & Dry Goods",
+                track_qty=True,
+                quantity=500.0,
+                unit="g",
+                in_stock=True,
+            ),
+            PantryRow(
+                id="p-pasta",
+                item="Pasta",
+                aisle="Grains & Dry Goods",
+                track_qty=True,
+                quantity=2.0,
+                unit="lb",
+                in_stock=True,
+            ),
+        ]
+        deltas = [
+            # 2 tbsp dried oregano = 6 tsp * 1.0 g/tsp = 6.0 g -> 3.0 + 6.0 = 9.0 g (preserves g)
+            PantryDelta(item="dried oregano", quantity=2.0, unit="tbsp", aisle="Spices & Oils"),
+            # Receipt alias matches Chicken Breast
+            PantryDelta(item="CHKN BRST, BNLS", quantity=3.0, unit="lb", aisle="Protein"),
+            # Must NOT match Mixed Nuts or Pasta -> new_candidates[]
+            PantryDelta(item="walnuts", quantity=8.0, unit="oz", aisle="Grains & Dry Goods"),
+            PantryDelta(item="pecans", quantity=8.0, unit="oz", aisle="Grains & Dry Goods"),
+            PantryDelta(item="egg noodles", quantity=12.0, unit="oz", aisle="Grains & Dry Goods"),
+        ]
+
+        out = apply_pantry_update(
+            PantryApplyInput(mode="restock", event_key="restock-spices-001", pantry=pantry, deltas=deltas)
+        )
+        assert out.warnings == []
+        by_id = {row.id: row for row in out.applied}
+        assert by_id["p-oregano"].new_quantity == pytest.approx(9.0)
+        assert by_id["p-oregano"].unit == "g"
+        assert by_id["p-chicken"].new_quantity == pytest.approx(5.0)
+        assert by_id["p-chicken"].unit == "lb"
+        assert [cand.item for cand in out.new_candidates] == ["walnuts", "pecans", "egg noodles"]
+
+    def test_restock_alias_collision_keeps_primary_row_and_emits_warning(self) -> None:
+        pantry = [
+            PantryRow(
+                id="p-sea-salt",
+                item="Sea Salt",
+                aisle="Spices & Oils",
+                track_qty=True,
+                quantity=150.0,
+                unit="g",
+                in_stock=True,
+                aliases=["salt"],
+            ),
+            PantryRow(
+                id="p-salt",
+                item="Salt",
+                aisle="Spices & Oils",
+                track_qty=True,
+                quantity=50.0,
+                unit="g",
+                in_stock=True,
+            ),
+        ]
+        out = apply_pantry_update(
+            PantryApplyInput(
+                mode="restock",
+                event_key="restock-alias-col",
+                pantry=pantry,
+                deltas=[PantryDelta(item="salt", quantity=10.0, unit="g", aisle="Spices & Oils")],
+            )
+        )
+        assert len(out.warnings) == 1
+        assert "collides" in out.warnings[0]
+        assert len(out.applied) == 1
+        assert out.applied[0].id == "p-salt"
+        assert out.applied[0].new_quantity == pytest.approx(60.0)

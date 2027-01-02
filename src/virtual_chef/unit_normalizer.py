@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
+
+from virtual_chef.spice_density import SPICE_GRAMS_PER_TSP
 
 # Tolerance used when checking promotion thresholds (e.g., 3 * 4.92892 ml = 14.78676 ml vs 14.7868 ml tbsp).
 _THRESHOLD_REL_EPS = 1e-4
@@ -343,11 +347,76 @@ def _singularize_word(word: str) -> str:
     return word
 
 
+_DENSITY_STRIP_PREFIXES: tuple[str, ...] = (
+    "freshly ground",
+    "freshly",
+    "organic",
+    "dried",
+    "ground",
+    "coarse",
+    "kosher",
+    "fine",
+    "pure",
+    "sea",
+)
+
+
 def normalize_ingredient_name(name: str) -> str:
     """Return canonical lowercase, whitespace-normalized, singularized ingredient name."""
-    cleaned = re.sub(r"\s+", " ", name).strip(" ,;-").lower()
+    normalized_quotes = name.replace("\u2019", "'").replace("\u2018", "'")
+    cleaned = re.sub(r"\s+", " ", normalized_quotes).strip(" ,;-").lower()
     if not cleaned:
         return ""
     words = cleaned.split(" ")
     words[-1] = _singularize_word(words[-1])
     return " ".join(words)
+
+
+def _fold_ascii(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _lookup_density_exact(normalized: str) -> Decimal | None:
+    if normalized in SPICE_GRAMS_PER_TSP:
+        return SPICE_GRAMS_PER_TSP[normalized]
+    folded = _fold_ascii(normalized)
+    return SPICE_GRAMS_PER_TSP.get(folded)
+
+
+def _lookup_density_with_prefixes(normalized: str) -> Decimal | None:
+    candidate = normalized
+    while True:
+        stripped_any = False
+        for prefix in _DENSITY_STRIP_PREFIXES:
+            token = f"{prefix} "
+            if candidate.startswith(token):
+                remainder = candidate[len(token) :].strip()
+                if remainder:
+                    candidate = remainder
+                    stripped_any = True
+                    hit = _lookup_density_exact(candidate)
+                    if hit is not None:
+                        return hit
+                    break
+        if not stripped_any:
+            return None
+
+
+def lookup_spice_density_g_per_tsp(*names: str) -> Decimal | None:
+    """Return curated grams-per-teaspoon density for an explicitly mapped spice/seasoning, else ``None``.
+
+    Checks exact normalized keys across all candidate names (in priority order) before
+    falling back to stripping leading culinary modifiers (e.g. ``dried``, ``ground``,
+    ``freshly ground``). Never guesses densities for unmapped ingredients.
+    """
+    normalized_candidates = [norm for raw in names if (norm := normalize_ingredient_name(raw))]
+    for candidate in normalized_candidates:
+        hit = _lookup_density_exact(candidate)
+        if hit is not None:
+            return hit
+    for candidate in normalized_candidates:
+        hit = _lookup_density_with_prefixes(candidate)
+        if hit is not None:
+            return hit
+    return None

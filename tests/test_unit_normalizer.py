@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pytest
 
 from virtual_chef.unit_normalizer import (
@@ -13,6 +15,7 @@ from virtual_chef.unit_normalizer import (
     format_quantity,
     get_unit_dimension,
     get_unit_system,
+    lookup_spice_density_g_per_tsp,
     merge_compatible_quantities,
     normalize_ingredient_name,
     normalize_unit,
@@ -247,7 +250,80 @@ class TestSingularization:
             ("rolled oats", "rolled oats"),
             ("mixed greens", "mixed greens"),
             ("  Extra Virgin   Olive Oil  ", "extra virgin olive oil"),
+            ("N\u2019Orleans Cajun Seasoning", "n'orleans cajun seasoning"),
         ],
     )
     def test_normalize_ingredient_name(self, raw: str, expected: str) -> None:
         assert normalize_ingredient_name(raw) == expected
+
+
+class TestSpiceDensityLookup:
+    """Verify curated USDA/label spice density lookup and strict None fallback for unmapped items."""
+
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("Adobo Seasoning", Decimal("4.0")),
+            ("Black Pepper", Decimal("2.3")),
+            ("Cajun Seasoning", Decimal("3.2")),
+            ("Cayenne Pepper", Decimal("1.8")),
+            ("Chili Powder", Decimal("2.7")),
+            ("Cinnamon", Decimal("2.6")),
+            ("Cloves", Decimal("2.1")),
+            ("Coconut Oil", Decimal("4.53")),
+            ("Cumin", Decimal("2.1")),
+            ("Curry Powder", Decimal("2.0")),
+            ("Garlic Powder", Decimal("3.1")),
+            ("Ginger Powder", Decimal("1.8")),
+            ("Honey", Decimal("7.0")),
+            ("Italian Herb Seasoning", Decimal("1.0")),
+            ("Jamaican Jerk Seasoning", Decimal("3.0")),
+            ("Kick'n Chicken Seasoning", Decimal("3.2")),
+            ("Lemon Pepper", Decimal("3.6")),
+            ("Montreal Steak Seasoning", Decimal("3.2")),
+            ("N'Orleans Cajun Seasoning", Decimal("3.2")),
+            ("N\u2019Orleans Cajun", Decimal("3.2")),
+            ("Nutmeg", Decimal("2.2")),
+            ("Onion Powder", Decimal("2.4")),
+            ("Orange Saz\u00f3n", Decimal("4.0")),
+            ("Oregano", Decimal("1.0")),
+            ("Paprika", Decimal("2.3")),
+            ("Sage", Decimal("0.7")),
+            ("Saz\u00f3n", Decimal("4.0")),
+            ("Sea Salt", Decimal("6.0")),
+            ("Kosher Salt", Decimal("4.8")),
+            ("Seafood Magic", Decimal("3.2")),
+            ("Turmeric", Decimal("3.0")),
+            ("White Pepper", Decimal("2.4")),
+            ("Whole Cloves", Decimal("2.0")),
+            ("Baking Powder", Decimal("4.6")),
+            ("Baking Soda", Decimal("4.6")),
+            ("Cocoa Powder", Decimal("1.8")),
+            ("freshly ground black pepper", Decimal("2.3")),
+            ("dried oregano", Decimal("1.0")),
+        ],
+    )
+    def test_seeded_spices_and_variants_resolve_deterministically(self, name: str, expected: Decimal) -> None:
+        assert lookup_spice_density_g_per_tsp(name) == expected
+
+    def test_priority_order_prefers_pantry_item_over_recipe_modifier(self) -> None:
+        # Pantry item "Sea Salt" (6.0 g/tsp) takes priority over recipe "kosher salt" (4.8 g/tsp)
+        assert lookup_spice_density_g_per_tsp("Sea Salt", "salt", "kosher salt") == Decimal("6.0")
+
+    @pytest.mark.parametrize(
+        "unmapped",
+        [
+            "quinoa",
+            "flour",
+            "Cinnamon Sticks",
+            "garlic clove",
+            "Mixed Nuts",
+            "Pasta",
+            "egg noodles",
+            "olive oil",
+            "chicken broth",
+            "mystery spice blend",
+        ],
+    )
+    def test_unmapped_items_return_none(self, unmapped: str) -> None:
+        assert lookup_spice_density_g_per_tsp(unmapped) is None
