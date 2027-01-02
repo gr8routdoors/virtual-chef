@@ -1,74 +1,57 @@
 ---
 name: virtual-chef
-description: Deterministic recipe ingestion and weekly meal-prep grocery planning using the bundled virtual-chef Python CLI (from gr8routdoors/virtual-chef v0.1.0), Notion Recipes and Pantry databases, and Todoist Supplies. Use whenever the user asks to import or save a recipe URL into Notion, check or update kitchen pantry staples, plan weekly meals, scale servings, merge recipe ingredients, subtract pantry staples, or push a grocery list to Todoist Supplies.
+description: Deterministic recipe ingestion, weekly meal-prep grocery planning, and closed-loop pantry restock/consumption using the bundled virtual-chef Python CLI (from gr8routdoors/virtual-chef trunk, PRs #1-#4 merged), Notion Recipes and Pantry databases, and Todoist Supplies. Use whenever the user asks to import or save a recipe URL into Notion, check or update kitchen pantry staples, plan weekly meals, scale servings, merge recipe ingredients, subtract pantry staples (binary or quantity/unit), restock from a receipt/free-text, decrement cooked meals, or push a grocery list to Todoist Supplies.
 ---
 # Virtual Chef
 
-Run the bundled deterministic Python CLI under `scripts/virtual_chef/` to ingest `schema.org/Recipe` JSON-LD recipes into Notion and compute aisle-sorted, pantry-subtracted shopping lists for Todoist `Supplies`.
+Run the bundled deterministic Python CLI under `scripts/virtual_chef/` to ingest `schema.org/Recipe` JSON-LD recipes into Notion, compute aisle-sorted pantry-subtracted shopping lists for Todoist `Supplies`, and deterministically apply restock/consume ledger updates.
 
 ## Data Store Locations (Notion)
 
+- **Virtual Chef Ops Homepage (read first for live state)** (`Health -> Ops`): `https://app.notion.com/p/4493afbf2c4081cda8eec3d5a7314b1e`
 - **Recipes DB** (`Health -> Reference -> Recipes`): `https://app.notion.com/p/6f036a4228a44f08afc0327cff89cc4e` (data source `collection://8ab3cb83-8b95-470d-b789-7c4832e0efe2`)
-- **Pantry DB** (`Health -> Reference -> Pantry`): `https://app.notion.com/p/4473afbf2c408181a0f3ccdddf0191dc` (data source `collection://4473afbf-2c40-81e9-89eb-000b2544e3cf`)
+- **Pantry DB** (`Health -> Reference -> Pantry`): `https://app.notion.com/p/4473afbf2c408181a0f3ccdddf0191dc` (data source `collection://4473afbf-2c40-81e9-89eb-000b2544e3cf`) — columns: `Item`, `Aisle`, `In Stock`, `Track Qty`, `Quantity`, `Unit`, `Notes`, `Aliases` (newline-separated)
+- **Nutrition & Ingredient Map DB** (`Health -> Reference -> Nutrition & Ingredient Map`): `https://app.notion.com/p/4493afbf2c4081c1bc61def59531cd47` (data source `collection://4493afbf-2c40-8117-ab07-000b5ed25f82`)
 - **Recipe Sources** (`Health -> Reference -> Recipe Sources`): `https://app.notion.com/p/4473afbf2c4081129881f8a23c3636f8`
-- **Virtual Chef v1 Spec** (`Health -> Ops -> Virtual Chef v1 Spec`): `https://app.notion.com/p/4473afbf2c408148a07eeaa7aeac094b`
+- **Milestone Specs (`Health -> Ops`):** v1 (`https://app.notion.com/p/4473afbf2c408148a07eeaa7aeac094b`), v0.2 (`https://app.notion.com/p/4493afbf2c40818eb43dcf8dbb58fbbf`), v0.3 (`https://app.notion.com/p/4493afbf2c40814c9890d39b38ac6270`)
 - **Todoist target**: `Supplies` project (one checkable task per net ingredient using the `display` string, grouped or labeled by `aisle`).
 
 ## Running the Bundled CLI
 
-Set `PYTHONPATH` to the skill's `scripts/` directory (uses Python 3.11+ with pre-installed `pydantic` and `httpx`).
+Set `PYTHONPATH` to the skill's `scripts/` directory (runs unmodified from upstream `gr8routdoors/virtual-chef` on Python 3.11+ with pre-installed `pydantic` and `httpx`).
 
 ```bash
 PYTHONPATH=<skill_dir>/scripts python3 -m virtual_chef.cli ingest <url> [--html-file <path>]
 PYTHONPATH=<skill_dir>/scripts python3 -m virtual_chef.cli plan-diff [--input <path>]
+PYTHONPATH=<skill_dir>/scripts python3 -m virtual_chef.cli pantry-apply [--input <path>]
 ```
 
 ## Workflows
 
-### 1. Import a Recipe URL into Notion
+### 1. Import (or Re-Ingest) a Recipe URL into Notion
 
-1. Run `virtual_chef.cli ingest "<url>"`. If outbound HTTP is blocked or returns an error payload on stderr, surface the exact `error_code` and `message` (do not invent ingredients).
-2. Read the JSON `Recipe` output from stdout.
-3. Derive `Source Domain` from `source_url` hostname.
-4. Create or update a row in the Notion `Recipes` database with:
-   - `Name`: `recipe.title`
-   - `Link`: `recipe.source_url`
-   - `Source Domain`: derived hostname
-   - `Servings`: `recipe.servings` (omit if null)
-   - `Prep Time (min)`: `recipe.prep_time_min` (fallback to `recipe.total_time_min` if null)
-   - `Status`: `"Try Next"` (unless user specifies `"Rotation"`)
-   - `Method`: `recipe.methods`
-   - `Tags`: `recipe.tags`
-5. Populate the Notion page body with three sections in order:
-   - `## Ingredients` (human-readable bulleted list using each ingredient's `raw` text)
-   - `## Instructions` (numbered list from `recipe.instructions`)
-   - `## Canonical Data` toggle containing a single fenced `json` block holding the exact unmodified `Recipe` JSON output.
+1. Run `virtual_chef.cli ingest "<url>"` directly (uses `httpx`; do **not** wrap in stdlib `urllib`—see Gotchas). On error, surface exact `error_code` and `message`; never overwrite a working Notion row on a failed re-ingest.
+2. Read the JSON `Recipe` output from stdout and derive `Source Domain` from `source_url`.
+3. Create or **partially upsert** the Notion `Recipes` row (matching by `Link`):
+   - **New row:** set `Name`, `Link`, `Source Domain`, `Servings`, `Prep Time (min)`, `Status` (`"Try Next"` unless specified `"Rotation"`), `Method`, `Tags`.
+   - **Re-ingest (existing row):** overwrite only `## Ingredients`, `## Instructions`, and `## Canonical Data` (plus updated `Servings`/`Prep Time`), **preserving** `Status`, user-added `Tags`, and personal `## Notes`.
+4. Keep page body sections in order: `## Ingredients`, `## Instructions`, optional `## Notes`, and `## Canonical Data` toggle (chunk fenced JSON across blocks if >2,000 chars).
 
 ### 2. Plan Weekly Meals & Push Shopping Delta to Todoist Supplies
 
-1. Fetch the selected recipe pages from Notion and extract the JSON block inside each page's `## Canonical Data` toggle (authoritative source for `plan-diff`).
-2. Query the Notion `Pantry` database for all rows where `In Stock` is checked (`true`). Map each row to `{"item": row["Item"], "aisle": row["Aisle"]}`.
-3. Build `PlanDiffInput` JSON:
+1. Fetch selected recipe pages from Notion and extract the JSON inside `## Canonical Data`.
+2. Query Notion `Pantry` where `In Stock == true` (`{"item", "aisle"}` for binary staples; include `quantity`/`unit` when `Track Qty == true`).
+3. Pipe `PlanDiffInput` JSON into `python3 -m virtual_chef.cli plan-diff`.
+4. Surface `warnings` and `excluded_pantry` clearly, and push `items[]` (`item.display`) to Todoist `Supplies` in aisle order.
 
-```json
-{
-  "selections": [
-    { "recipe": {}, "target_servings": 6 }
-  ],
-  "pantry_in_stock": [
-    { "item": "olive oil", "aisle": "Spices & Oils" }
-  ]
-}
-```
+### 3. Restock / Consume Pantry (`pantry-apply`, PR #4)
 
-4. Pipe `PlanDiffInput` into `python3 -m virtual_chef.cli plan-diff` via stdin (or `--input`).
-5. Review `warnings` and `excluded_pantry` in the output.
-6. Push each entry in `items[]` to Todoist `Supplies` using `item.display` (e.g. `"Fresh parsley - 2 tbsp"`), preserving aisle order. Report the added items, excluded pantry staples, and any warnings clearly to the user.
+- Pipe `PantryApplyInput` JSON (`mode`: `"restock"` or `"consume"`, `event_key`, `pantry[]` with Notion `id`, plus `deltas[]` for restock or `recipe` + `servings_cooked` for consume) into `python3 -m virtual_chef.cli pantry-apply`.
+- Always confirm receipt parses in a table before writing; keep `Pantry.Aliases` newline-separated (never comma-delimited) and never persist receipt PII.
 
 ## Gotchas
 
-- Never guess cross-dimension unit conversions or silently drop items. Surface any `warnings` from `plan-diff` verbatim.
-- `Pantry` tracks evergreen staples only (oils, spices, dry goods). Perishables default to "buy" unless the user explicitly says they already have them.
+- **Always call `virtual_chef.cli ingest <url>` directly (uses `httpx`).** Do **not** pre-fetch recipe pages with Python stdlib `urllib` or add a `curl` wrapper: WordPress/CDN recipe sites serve large pages (600 KB–1 MB) with `Transfer-Encoding: chunked` and Brotli (`br`), causing stdlib `http.client` (`urllib`) to fail with `IncompleteRead`, while `httpx` handles them cleanly.
+- Never guess cross-dimension unit conversions or silently drop items; surface `warnings` verbatim.
 - `eatingwell.com` returns HTTP 402 and is excluded from vetted sources.
-- The bundled copy of `jsonld_parser.py` and `pantry_diff.py` converts two Python 3.12 PEP 695 `type X = ...` aliases to standard assignments so the modules run cleanly on Python 3.11 inside the sandbox VM.
-- Keep `gr8routdoors/virtual-chef` as the canonical upstream repo; update this skill bundle when a new release changes `src/virtual_chef/`.
+- Keep `gr8routdoors/virtual-chef` (default branch `trunk`) as the canonical upstream repo; this bundle runs unmodified upstream code on Python 3.11+ with zero local patches.
