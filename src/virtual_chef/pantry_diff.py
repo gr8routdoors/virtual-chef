@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import TypeAlias, TypeVar
 
 from virtual_chef.aisle_classifier import classify_aisle
 from virtual_chef.models import (
@@ -16,14 +18,24 @@ from virtual_chef.models import (
     ShoppingItem,
 )
 from virtual_chef.unit_normalizer import (
+    US_UNITS,
+    VOLUME_TO_ML,
+    WEIGHT_TO_G,
     MeasuredQuantity,
     UnitDimension,
     format_quantity,
+    from_base_amount,
     get_unit_dimension,
     merge_compatible_quantities,
     normalize_ingredient_name,
     normalize_unit,
+    to_base_amount,
+    units_are_compatible,
 )
+
+# Relative tolerance for checking full pantry coverage across rounded US/metric factors
+# (e.g., 3 tsp = 14.78676 ml covers 1 tbsp = 14.7868 ml).
+_COVERAGE_REL_EPS = 1e-4
 
 # Exact allowlisted culinary-modifier prefixes from Virtual Chef v1 Spec Section 5.4.
 ALLOWED_PANTRY_PREFIXES: frozenset[str] = frozenset(
@@ -68,7 +80,8 @@ _CONTAINER_SIZE_RE = re.compile(
     re.IGNORECASE,
 )
 
-type _BucketKey = tuple[str, str | None, str | None]
+_BucketKey: TypeAlias = tuple[str, str | None, str | None]
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +93,21 @@ class _ScaledIngredient:
     aisle: Aisle
     notes: str | None
     source: str
+
+
+@dataclass(slots=True)
+class _PantryLot:
+    dimension: UnitDimension
+    unit: str | None
+    remaining_base: float
+    original_label: str
+
+
+@dataclass(slots=True)
+class _PantryStock:
+    label: str
+    is_binary: bool = False
+    lots: list[_PantryLot] = field(default_factory=list[_PantryLot])
 
 
 def _classify_ingredient_aisle(explicit_aisle: Aisle, raw_name: str, canonical_name: str) -> Aisle:
@@ -115,27 +143,13 @@ def format_display(name: str, quantity: float | None, unit: str | None) -> str:
     return title_name
 
 
-def _build_pantry_lookup(plan_input: PlanDiffInput) -> dict[str, str]:
-    lookup: dict[str, str] = {}
-    for entry in plan_input.pantry_in_stock:
-        exact_label = entry.item.strip()
-        normalized = normalize_ingredient_name(exact_label)
-        if normalized and normalized not in lookup:
-            lookup[normalized] = exact_label
-    return lookup
-
-
-def match_pantry_item(canonical_name: str, pantry_lookup: dict[str, str]) -> str | None:
-    """Match a canonical ingredient name against in-stock pantry items (Section 5.4).
-
-    Matches only via exact normalized match OR stripping allowlisted leading
-    culinary-modifier prefixes. Never performs unrestricted substring matching.
-    """
+def _find_matching_pantry_key(canonical_name: str, pantry_map: Mapping[str, _T]) -> str | None:
+    """Locate a matching normalized key via exact match or allowlisted culinary-modifier prefixes only."""
     normalized = normalize_ingredient_name(canonical_name)
     if not normalized:
         return None
-    if normalized in pantry_lookup:
-        return pantry_lookup[normalized]
+    if normalized in pantry_map:
+        return normalized
 
     candidate = normalized
     while True:
@@ -147,11 +161,65 @@ def match_pantry_item(canonical_name: str, pantry_lookup: dict[str, str]) -> str
                 if remainder:
                     candidate = remainder
                     stripped_any = True
-                    if candidate in pantry_lookup:
-                        return pantry_lookup[candidate]
+                    if candidate in pantry_map:
+                        return candidate
                     break
         if not stripped_any:
             return None
+
+
+def match_pantry_item(canonical_name: str, pantry_lookup: dict[str, str]) -> str | None:
+    """Match a canonical ingredient name against in-stock pantry items (Section 5.4).
+
+    Matches only via exact normalized match OR stripping allowlisted leading
+    culinary-modifier prefixes. Never performs unrestricted substring matching.
+    """
+    matched_key = _find_matching_pantry_key(canonical_name, pantry_lookup)
+    return pantry_lookup[matched_key] if matched_key is not None else None
+
+
+def _build_pantry_stocks(plan_input: PlanDiffInput) -> dict[str, _PantryStock]:
+    stocks: dict[str, _PantryStock] = {}
+    for entry in plan_input.pantry_in_stock:
+        exact_label = entry.item.strip()
+        normalized = normalize_ingredient_name(exact_label)
+        if not normalized:
+            continue
+        stock = stocks.get(normalized)
+        if stock is None:
+            stock = _PantryStock(label=exact_label)
+            stocks[normalized] = stock
+
+        if entry.quantity is None:
+            stock.is_binary = True
+            continue
+        if entry.quantity <= 0:
+            continue
+
+        canon_unit = normalize_unit(entry.unit)
+        base_amount, dimension = to_base_amount(entry.quantity, canon_unit)
+        lot_label = f"{format_quantity(entry.quantity)} {canon_unit}" if canon_unit else format_quantity(entry.quantity)
+        merged_existing = False
+        for lot in stock.lots:
+            if units_are_compatible(lot.unit, canon_unit):
+                lot.remaining_base += base_amount
+                lot.original_label = f"{lot.original_label} + {lot_label}"
+                merged_existing = True
+                break
+        if not merged_existing:
+            stock.lots.append(
+                _PantryLot(
+                    dimension=dimension,
+                    unit=canon_unit,
+                    remaining_base=base_amount,
+                    original_label=lot_label,
+                )
+            )
+    return {key: stock for key, stock in stocks.items() if stock.is_binary or stock.lots}
+
+
+def _format_pantry_lots(lots: list[_PantryLot]) -> str:
+    return ", ".join(lot.original_label for lot in lots)
 
 
 def _scale_selection(selection: PlanSelection, warnings: list[str]) -> list[_ScaledIngredient]:
@@ -233,11 +301,137 @@ def _resolve_aisle(canonical_name: str, entries: list[_ScaledIngredient]) -> Ais
     return classify_aisle(canonical_name)
 
 
+def _shortage_display_units(
+    shortage_base: float,
+    dimension: UnitDimension,
+    contributing_units: set[str],
+    pantry_unit: str | None,
+) -> set[str]:
+    display_units = set(contributing_units)
+    if pantry_unit in US_UNITS and contributing_units.issubset(US_UNITS):
+        display_units.add(pantry_unit)
+    # Step down tiny remainders (< 0.25 cup or < 0.25 lb) so sub-teaspoon/ounce shortages stay readable.
+    if (
+        dimension == UnitDimension.VOLUME
+        and display_units == {"cup"}
+        and shortage_base < 0.25 * VOLUME_TO_ML["cup"] * (1.0 - _COVERAGE_REL_EPS)
+    ):
+        return set()
+    if (
+        dimension == UnitDimension.WEIGHT
+        and display_units == {"lb"}
+        and shortage_base < 0.25 * WEIGHT_TO_G["lb"] * (1.0 - _COVERAGE_REL_EPS)
+    ):
+        return set()
+    return display_units
+
+
+def _subtract_quantified_pantry_bucket(
+    canonical_name: str,
+    bucket_key: _BucketKey,
+    bucket_entries: list[_ScaledIngredient],
+    stock: _PantryStock,
+    warnings: list[str],
+    excluded_groups: dict[tuple[str, str], list[str]],
+) -> ShoppingItem | None:
+    sources = _dedupe_preserve_order([entry.source for entry in bucket_entries])
+    aisle = _resolve_aisle(canonical_name, bucket_entries)
+    has_remaining_stock = any(lot.remaining_base > 0 for lot in stock.lots)
+
+    if bucket_key[0] == "unquantified":
+        if has_remaining_stock:
+            warnings.append(
+                f"Cannot subtract quantified pantry item '{stock.label}' ({_format_pantry_lots(stock.lots)}) "
+                f"from unquantified '{canonical_name}'; keeping in shopping list"
+            )
+        return ShoppingItem(
+            name=canonical_name,
+            quantity=None,
+            unit=None,
+            aisle=aisle,
+            sources=sources,
+            display=format_display(canonical_name, None, None),
+        )
+
+    measurements = [
+        MeasuredQuantity(quantity=entry.quantity, unit=entry.unit)
+        for entry in bucket_entries
+        if entry.quantity is not None
+    ]
+    first_unit = normalize_unit(measurements[0].unit)
+    dimension = get_unit_dimension(first_unit)
+    contributing_units: set[str] = set()
+    needed_base = 0.0
+    for item in measurements:
+        canon_unit = normalize_unit(item.unit)
+        amount, _ = to_base_amount(item.quantity, canon_unit)
+        needed_base += amount
+        if canon_unit is not None:
+            contributing_units.add(canon_unit)
+
+    compatible_lot = next((lot for lot in stock.lots if units_are_compatible(lot.unit, first_unit)), None)
+    if compatible_lot is None:
+        if has_remaining_stock:
+            warnings.append(
+                f"Cannot subtract pantry item '{stock.label}' ({_format_pantry_lots(stock.lots)}) from "
+                f"'{canonical_name}' ({_describe_bucket(bucket_key, bucket_entries)}): incompatible unit dimensions; "
+                "keeping full amount in shopping list"
+            )
+        merged = from_base_amount(
+            needed_base,
+            dimension,
+            contributing_units=contributing_units,
+            count_unit=first_unit,
+        )
+        return ShoppingItem(
+            name=canonical_name,
+            quantity=merged.quantity,
+            unit=merged.unit,
+            aisle=aisle,
+            sources=sources,
+            display=format_display(canonical_name, merged.quantity, merged.unit),
+        )
+
+    available = compatible_lot.remaining_base
+    if available > 0 and available >= needed_base * (1.0 - _COVERAGE_REL_EPS):
+        compatible_lot.remaining_base = max(0.0, available - needed_base)
+        excluded_groups[(canonical_name, stock.label)].extend(sources)
+        return None
+
+    shortage_base = needed_base - available
+    compatible_lot.remaining_base = 0.0
+    display_units = (
+        _shortage_display_units(shortage_base, dimension, contributing_units, compatible_lot.unit)
+        if available > 0
+        else contributing_units
+    )
+    net = from_base_amount(
+        shortage_base,
+        dimension,
+        contributing_units=display_units,
+        count_unit=first_unit,
+    )
+    return ShoppingItem(
+        name=canonical_name,
+        quantity=net.quantity,
+        unit=net.unit,
+        aisle=aisle,
+        sources=sources,
+        display=format_display(canonical_name, net.quantity, net.unit),
+    )
+
+
 def _merge_name_group(
     canonical_name: str,
     entries: list[_ScaledIngredient],
+    stock: _PantryStock | None,
     warnings: list[str],
+    excluded_groups: dict[tuple[str, str], list[str]],
 ) -> list[ShoppingItem]:
+    if stock is not None and stock.is_binary:
+        excluded_groups[(canonical_name, stock.label)].extend(entry.source for entry in entries)
+        return []
+
     buckets: dict[_BucketKey, list[_ScaledIngredient]] = defaultdict(list)
     for entry in entries:
         buckets[_bucket_key_for_entry(entry)].append(entry)
@@ -251,6 +445,19 @@ def _merge_name_group(
 
     items: list[ShoppingItem] = []
     for key, bucket_entries in buckets.items():
+        if stock is not None:
+            item = _subtract_quantified_pantry_bucket(
+                canonical_name,
+                key,
+                bucket_entries,
+                stock,
+                warnings,
+                excluded_groups,
+            )
+            if item is not None:
+                items.append(item)
+            continue
+
         sources = _dedupe_preserve_order([entry.source for entry in bucket_entries])
         aisle = _resolve_aisle(canonical_name, bucket_entries)
         if key[0] == "unquantified":
@@ -282,22 +489,24 @@ def _merge_name_group(
 def compute_plan_diff(plan_input: PlanDiffInput) -> PlanDiffOutput:
     """Scale recipe selections, subtract in-stock pantry staples, merge units, and sort by aisle."""
     warnings: list[str] = []
-    pantry_lookup = _build_pantry_lookup(plan_input)
+    pantry_stocks = _build_pantry_stocks(plan_input)
 
-    grouped_to_buy: dict[str, list[_ScaledIngredient]] = defaultdict(list)
-    excluded_groups: dict[tuple[str, str], list[str]] = defaultdict(list)
-
+    grouped_entries: dict[str, list[_ScaledIngredient]] = defaultdict(list)
     for selection in plan_input.selections:
         for entry in _scale_selection(selection, warnings):
-            matched_pantry = match_pantry_item(entry.name, pantry_lookup)
-            if matched_pantry is not None:
-                excluded_groups[(entry.name, matched_pantry)].append(entry.source)
-            else:
-                grouped_to_buy[entry.name].append(entry)
+            grouped_entries[entry.name].append(entry)
 
     items: list[ShoppingItem] = []
-    for canonical_name, entries in grouped_to_buy.items():
-        items.extend(_merge_name_group(canonical_name, entries, warnings))
+    excluded_groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+
+    matched_keys = {name: _find_matching_pantry_key(name, pantry_stocks) for name in grouped_entries}
+    ordered_names = sorted(grouped_entries, key=lambda name: (0 if matched_keys[name] == name else 1, name))
+
+    for canonical_name in ordered_names:
+        entries = grouped_entries[canonical_name]
+        matched_key = matched_keys[canonical_name]
+        stock = pantry_stocks[matched_key] if matched_key is not None else None
+        items.extend(_merge_name_group(canonical_name, entries, stock, warnings, excluded_groups))
 
     items.sort(
         key=lambda item: (

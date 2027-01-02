@@ -166,10 +166,12 @@ class PlanSelection(BaseModel):
 
 
 class PantryItem(BaseModel):
-    """An evergreen pantry staple currently in stock."""
+    """An evergreen pantry staple currently in stock, optionally quantified."""
 
     item: str = Field(min_length=1)
     aisle: Aisle | None = None
+    quantity: float | None = None
+    unit: str | None = None
 
     @field_validator("item")
     @classmethod
@@ -179,6 +181,29 @@ class PantryItem(BaseModel):
             msg = "Pantry item cannot be blank"
             raise ValueError(msg)
         return stripped
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def _reject_bool_quantity(cls, value: object) -> object:
+        return _reject_bool(value)
+
+    @field_validator("quantity")
+    @classmethod
+    def _validate_quantity(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        if not math.isfinite(value) or value < 0:
+            msg = "PantryItem quantity must be a finite non-negative number when provided"
+            raise ValueError(msg)
+        return float(value)
+
+    @field_validator("unit")
+    @classmethod
+    def _validate_unit(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
 
 
 class PlanDiffInput(BaseModel):

@@ -278,6 +278,23 @@ def _select_weight_display(total_g: float, contributing_units: set[str]) -> tupl
     return round_display_quantity(total_g / WEIGHT_TO_G["oz"]), "oz"
 
 
+def from_base_amount(
+    base_amount: float,
+    dimension: UnitDimension,
+    *,
+    contributing_units: set[str],
+    count_unit: str | None = None,
+) -> MeasuredQuantity:
+    """Convert a base-unit amount (ml, g, or count) back into a readable display quantity."""
+    if dimension == UnitDimension.VOLUME:
+        qty, display_unit = _select_volume_display(base_amount, contributing_units)
+        return MeasuredQuantity(quantity=qty, unit=display_unit)
+    if dimension == UnitDimension.WEIGHT:
+        qty, display_unit = _select_weight_display(base_amount, contributing_units)
+        return MeasuredQuantity(quantity=qty, unit=display_unit)
+    return MeasuredQuantity(quantity=round_display_quantity(base_amount), unit=count_unit)
+
+
 def merge_compatible_quantities(measurements: list[MeasuredQuantity]) -> MeasuredQuantity:
     """Merge a non-empty list of same-dimension compatible measurements into one display quantity.
 
@@ -302,13 +319,12 @@ def merge_compatible_quantities(measurements: list[MeasuredQuantity]) -> Measure
         if canon_unit is not None:
             contributing_units.add(canon_unit)
 
-    if dimension == UnitDimension.VOLUME:
-        qty, display_unit = _select_volume_display(total_base, contributing_units)
-        return MeasuredQuantity(quantity=qty, unit=display_unit)
-    if dimension == UnitDimension.WEIGHT:
-        qty, display_unit = _select_weight_display(total_base, contributing_units)
-        return MeasuredQuantity(quantity=qty, unit=display_unit)
-    return MeasuredQuantity(quantity=round_display_quantity(total_base), unit=first_unit)
+    return from_base_amount(
+        total_base,
+        dimension,
+        contributing_units=contributing_units,
+        count_unit=first_unit,
+    )
 
 
 def _singularize_word(word: str) -> str:

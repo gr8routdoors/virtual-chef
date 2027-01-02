@@ -367,6 +367,305 @@ class TestPantrySubtractionGuards:
         assert match_pantry_item("Salted Butter", lookup) is None
         assert match_pantry_item("   ", lookup) is None
 
+    def test_near_miss_false_positive_guards(self) -> None:
+        recipe = _make_recipe(
+            "Guardrail Stir Fry",
+            [
+                Ingredient(
+                    raw="2 tbsp unsalted butter",
+                    quantity=2.0,
+                    unit="tbsp",
+                    name="unsalted butter",
+                    aisle=Aisle.DAIRY_REFRIGERATED,
+                ),
+                Ingredient(
+                    raw="2 tbsp cornstarch",
+                    quantity=2.0,
+                    unit="tbsp",
+                    name="cornstarch",
+                    aisle=Aisle.GRAINS_DRY_GOODS,
+                ),
+                Ingredient(
+                    raw="1 red bell pepper",
+                    quantity=1.0,
+                    unit=None,
+                    name="bell pepper",
+                    aisle=Aisle.PRODUCE,
+                ),
+                Ingredient(
+                    raw="1 tsp black pepper",
+                    quantity=1.0,
+                    unit="tsp",
+                    name="black pepper",
+                    aisle=Aisle.SPICES_OILS,
+                ),
+            ],
+        )
+        pantry = [
+            PantryItem(item="salt", aisle=Aisle.SPICES_OILS),
+            PantryItem(item="corn", aisle=Aisle.FROZEN, quantity=2.0, unit="cup"),
+            PantryItem(item="pepper", aisle=Aisle.SPICES_OILS),
+        ]
+
+        output = compute_plan_diff(PlanDiffInput(selections=[PlanSelection(recipe=recipe)], pantry_in_stock=pantry))
+        assert output.excluded_pantry == []
+        assert output.warnings == []
+        assert {item.name for item in output.items} == {
+            "unsalted butter",
+            "cornstarch",
+            "bell pepper",
+            "black pepper",
+        }
+
+        # Pantry "black pepper" excludes "ground black pepper" but never "bell pepper"
+        pepper_recipe = _make_recipe(
+            "Pepper Check",
+            [
+                Ingredient(raw="1 bell pepper", quantity=1.0, unit=None, name="bell pepper", aisle=Aisle.PRODUCE),
+                Ingredient(
+                    raw="1 tsp ground black pepper",
+                    quantity=1.0,
+                    unit="tsp",
+                    name="ground black pepper",
+                    aisle=Aisle.SPICES_OILS,
+                ),
+            ],
+        )
+        pepper_out = compute_plan_diff(
+            PlanDiffInput(
+                selections=[PlanSelection(recipe=pepper_recipe)],
+                pantry_in_stock=[PantryItem(item="black pepper", aisle=Aisle.SPICES_OILS)],
+            )
+        )
+        assert [item.name for item in pepper_out.items] == ["bell pepper"]
+        assert [(ex.name, ex.matched_pantry_item) for ex in pepper_out.excluded_pantry] == [
+            ("ground black pepper", "black pepper")
+        ]
+
+
+class TestQuantifiedPantrySubtraction:
+    """Verify PR #3 optional quantity/unit pantry subtraction, full coverage, and mismatch warnings."""
+
+    def test_exact_subtraction_with_shortage_volume_weight_and_count(self) -> None:
+        r1 = _make_recipe(
+            "Broth Soup",
+            [
+                Ingredient(raw="1 cup chicken broth", quantity=1.0, unit="cup", name="chicken broth"),
+                Ingredient(raw="1.5 lb ground turkey", quantity=1.5, unit="lb", name="ground turkey"),
+                Ingredient(raw="500 g brown rice", quantity=500.0, unit="g", name="brown rice"),
+                Ingredient(raw="2 cans chickpeas", quantity=2.0, unit="can", name="chickpeas"),
+                Ingredient(raw="1 tsp kosher salt", quantity=1.0, unit="tsp", name="kosher salt"),
+            ],
+        )
+        r2 = _make_recipe(
+            "Grain Bowl",
+            [
+                Ingredient(raw="1.5 cups chicken broth", quantity=1.5, unit="cup", name="chicken broth"),
+                Ingredient(raw="1 can chickpeas", quantity=1.0, unit="can", name="chickpeas"),
+            ],
+        )
+        pantry = [
+            # Volume-to-volume (cross-unit: 8 tbsp = 0.5 cup subtracted from 2.5 cup -> 2 cup)
+            PantryItem(item="chicken broth", aisle=Aisle.CANNED_JARRED, quantity=8.0, unit="tbsp"),
+            # Weight-to-weight (cross-unit: 8 oz = 0.5 lb subtracted from 1.5 lb -> 1 lb)
+            PantryItem(item="ground turkey", aisle=Aisle.PROTEIN, quantity=8.0, unit="oz"),
+            # All-metric weight (200 g subtracted from 500 g -> 300 g)
+            PantryItem(item="brown rice", aisle=Aisle.GRAINS_DRY_GOODS, quantity=200.0, unit="g"),
+            # Count-to-count (1 can subtracted from 3 cans -> 2 can)
+            PantryItem(item="chickpeas", aisle=Aisle.CANNED_JARRED, quantity=1.0, unit="can"),
+            # Binary spice exclusion (quantity=None)
+            PantryItem(item="salt", aisle=Aisle.SPICES_OILS),
+        ]
+
+        output = compute_plan_diff(
+            PlanDiffInput(
+                selections=[PlanSelection(recipe=r1), PlanSelection(recipe=r2)],
+                pantry_in_stock=pantry,
+            )
+        )
+        assert output.warnings == []
+        assert [(ex.name, ex.matched_pantry_item) for ex in output.excluded_pantry] == [("kosher salt", "salt")]
+
+        by_name = {item.name: item for item in output.items}
+        assert by_name["chicken broth"].quantity == pytest.approx(2.0)
+        assert by_name["chicken broth"].unit == "cup"
+        assert by_name["chicken broth"].sources == ["Broth Soup", "Grain Bowl"]
+        assert by_name["chicken broth"].display == "Chicken broth — 2 cup"
+
+        assert by_name["ground turkey"].quantity == pytest.approx(1.0)
+        assert by_name["ground turkey"].unit == "lb"
+        assert by_name["ground turkey"].display == "Ground turkey — 1 lb"
+
+        assert by_name["brown rice"].quantity == pytest.approx(300.0)
+        assert by_name["brown rice"].unit == "g"
+        assert by_name["brown rice"].display == "Brown rice — 300 g"
+
+        assert by_name["chickpea"].quantity == pytest.approx(2.0)
+        assert by_name["chickpea"].unit == "can"
+        assert by_name["chickpea"].sources == ["Broth Soup", "Grain Bowl"]
+
+    def test_full_coverage_excludes_into_excluded_pantry(self) -> None:
+        recipe = _make_recipe(
+            "Simple Pasta",
+            [
+                # Exact cross-unit coverage: 3 tsp (14.78676 ml) covers 1 tbsp (14.7868 ml)
+                Ingredient(
+                    raw="1 tbsp extra virgin olive oil", quantity=1.0, unit="tbsp", name="extra virgin olive oil"
+                ),
+                # Excess stock coverage: 1 lb covers 8 oz
+                Ingredient(raw="8 oz whole wheat pasta", quantity=8.0, unit="oz", name="whole wheat pasta"),
+            ],
+        )
+        pantry = [
+            PantryItem(item="olive oil", aisle=Aisle.SPICES_OILS, quantity=3.0, unit="tsp"),
+            PantryItem(item="whole wheat pasta", aisle=Aisle.GRAINS_DRY_GOODS, quantity=1.0, unit="lb"),
+        ]
+
+        output = compute_plan_diff(PlanDiffInput(selections=[PlanSelection(recipe=recipe)], pantry_in_stock=pantry))
+        assert output.items == []
+        assert output.warnings == []
+        assert [(ex.name, ex.matched_pantry_item, ex.sources) for ex in output.excluded_pantry] == [
+            ("extra virgin olive oil", "olive oil", ["Simple Pasta"]),
+            ("whole wheat pasta", "whole wheat pasta", ["Simple Pasta"]),
+        ]
+
+    def test_shared_quantified_pantry_budget_prioritizes_exact_match_before_prefix(self) -> None:
+        r1 = _make_recipe(
+            "Salad",
+            [Ingredient(raw="3 tbsp extra virgin olive oil", quantity=3.0, unit="tbsp", name="extra virgin olive oil")],
+        )
+        r2 = _make_recipe(
+            "Roast",
+            [Ingredient(raw="3 tbsp olive oil", quantity=3.0, unit="tbsp", name="olive oil")],
+        )
+        pantry = [PantryItem(item="olive oil", aisle=Aisle.SPICES_OILS, quantity=4.0, unit="tbsp")]
+
+        output = compute_plan_diff(
+            PlanDiffInput(selections=[PlanSelection(recipe=r1), PlanSelection(recipe=r2)], pantry_in_stock=pantry)
+        )
+        assert output.warnings == []
+        # Exact match "olive oil" (3 tbsp) is satisfied first, leaving 1 tbsp for prefix match "extra virgin olive oil"
+        assert [(ex.name, ex.matched_pantry_item) for ex in output.excluded_pantry] == [("olive oil", "olive oil")]
+        assert len(output.items) == 1
+        assert output.items[0].name == "extra virgin olive oil"
+        assert output.items[0].quantity == pytest.approx(2.0)
+        assert output.items[0].unit == "tbsp"
+
+    def test_zero_quantity_pantry_items_do_not_emit_spurious_mismatch_warnings(self) -> None:
+        recipe = _make_recipe(
+            "Grain Bowl",
+            [
+                Ingredient(raw="2 cups quinoa", quantity=2.0, unit="cup", name="quinoa"),
+                Ingredient(raw="1 cup brown rice", quantity=1.0, unit="cup", name="brown rice"),
+            ],
+        )
+        pantry = [
+            PantryItem(item="quinoa", aisle=Aisle.GRAINS_DRY_GOODS, quantity=0.0, unit=None),
+            PantryItem(item="brown rice", aisle=Aisle.GRAINS_DRY_GOODS, quantity=0.0, unit="oz"),
+        ]
+        output = compute_plan_diff(PlanDiffInput(selections=[PlanSelection(recipe=recipe)], pantry_in_stock=pantry))
+        assert output.warnings == []
+        assert output.excluded_pantry == []
+        by_name = {item.name: item for item in output.items}
+        assert by_name["quinoa"].quantity == pytest.approx(2.0)
+        assert by_name["quinoa"].unit == "cup"
+        assert by_name["brown rice"].quantity == pytest.approx(1.0)
+        assert by_name["brown rice"].unit == "cup"
+
+    def test_small_us_subtraction_remainders_step_down_to_readable_units(self) -> None:
+        recipe = _make_recipe(
+            "Precision Soup",
+            [
+                Ingredient(raw="1 cup chicken broth", quantity=1.0, unit="cup", name="chicken broth"),
+                Ingredient(raw="1 cup vegetable broth", quantity=1.0, unit="cup", name="vegetable broth"),
+                Ingredient(raw="1 lb chicken breast", quantity=1.0, unit="lb", name="chicken breast"),
+                Ingredient(raw="1 cup quinoa", quantity=1.0, unit="cup", name="quinoa"),
+            ],
+        )
+        pantry = [
+            # 1 cup (236.588 ml) - 15.99 tbsp (236.4409 ml) -> ~0.03 tsp (not 0.0006 cup)
+            PantryItem(item="chicken broth", aisle=Aisle.CANNED_JARRED, quantity=15.99, unit="tbsp"),
+            # 1 cup - 14 tbsp -> 2 tbsp
+            PantryItem(item="vegetable broth", aisle=Aisle.CANNED_JARRED, quantity=14.0, unit="tbsp"),
+            # 1 lb - 14 oz -> 2 oz
+            PantryItem(item="chicken breast", aisle=Aisle.PROTEIN, quantity=14.0, unit="oz"),
+            # 1 cup - 0.5 cup -> stays 0.5 cup
+            PantryItem(item="quinoa", aisle=Aisle.GRAINS_DRY_GOODS, quantity=0.5, unit="cup"),
+        ]
+        output = compute_plan_diff(PlanDiffInput(selections=[PlanSelection(recipe=recipe)], pantry_in_stock=pantry))
+        assert output.warnings == []
+        by_name = {item.name: item for item in output.items}
+        assert by_name["chicken broth"].unit == "tsp"
+        assert by_name["chicken broth"].quantity == pytest.approx(0.03)
+        assert by_name["vegetable broth"].unit == "tbsp"
+        assert by_name["vegetable broth"].quantity == pytest.approx(2.0)
+        assert by_name["chicken breast"].unit == "oz"
+        assert by_name["chicken breast"].quantity == pytest.approx(2.0)
+        assert by_name["quinoa"].unit == "cup"
+        assert by_name["quinoa"].quantity == pytest.approx(0.5)
+
+    def test_dimension_mismatch_keeps_item_and_emits_warning(self) -> None:
+        recipe = _make_recipe(
+            "Quinoa Salad",
+            [
+                Ingredient(raw="2 cups quinoa", quantity=2.0, unit="cup", name="quinoa"),
+                Ingredient(raw="2 tbsp cilantro", quantity=2.0, unit="tbsp", name="cilantro"),
+                Ingredient(raw="olive oil to taste", quantity=None, unit=None, name="olive oil"),
+            ],
+        )
+        pantry = [
+            # Weight vs volume mismatch
+            PantryItem(item="quinoa", aisle=Aisle.GRAINS_DRY_GOODS, quantity=8.0, unit="oz"),
+            # Count vs volume mismatch
+            PantryItem(item="cilantro", aisle=Aisle.PRODUCE, quantity=1.0, unit="bunch"),
+            # Quantified pantry vs unquantified recipe need
+            PantryItem(item="olive oil", aisle=Aisle.SPICES_OILS, quantity=1.0, unit="cup"),
+        ]
+
+        output = compute_plan_diff(PlanDiffInput(selections=[PlanSelection(recipe=recipe)], pantry_in_stock=pantry))
+        assert output.excluded_pantry == []
+        by_name = {item.name: item for item in output.items}
+        assert by_name["quinoa"].quantity == pytest.approx(2.0)
+        assert by_name["quinoa"].unit == "cup"
+        assert by_name["cilantro"].quantity == pytest.approx(2.0)
+        assert by_name["cilantro"].unit == "tbsp"
+        assert by_name["olive oil"].quantity is None
+
+        assert len(output.warnings) == 3
+        assert any("quinoa" in w and "8 oz" in w and "cup" in w for w in output.warnings)
+        assert any("cilantro" in w and "1 bunch" in w and "tbsp" in w for w in output.warnings)
+        assert any("olive oil" in w and "unquantified" in w for w in output.warnings)
+
+    def test_cli_plan_diff_with_quantified_pantry_subtraction(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        recipe = _make_recipe(
+            "Chicken Broth Rice",
+            [
+                Ingredient(raw="2 cups chicken broth", quantity=2.0, unit="cup", name="chicken broth"),
+                Ingredient(raw="1 tsp kosher salt", quantity=1.0, unit="tsp", name="kosher salt"),
+            ],
+            servings=4,
+        )
+        plan_input = PlanDiffInput(
+            selections=[PlanSelection(recipe=recipe, target_servings=4)],
+            pantry_in_stock=[
+                PantryItem(item="chicken broth", aisle=Aisle.CANNED_JARRED, quantity=0.5, unit="cup"),
+                PantryItem(item="salt", aisle=Aisle.SPICES_OILS),
+            ],
+        )
+        monkeypatch.setattr("sys.stdin", io.StringIO(plan_input.model_dump_json()))
+        exit_code = main(["plan-diff"])
+        captured = capsys.readouterr()
+        assert exit_code == 0
+        assert captured.err == ""
+        parsed = PlanDiffOutput.model_validate_json(captured.out)
+        assert len(parsed.items) == 1
+        assert parsed.items[0].display == "Chicken broth — 1.5 cup"
+        assert [(ex.name, ex.matched_pantry_item) for ex in parsed.excluded_pantry] == [("kosher salt", "salt")]
+
 
 class TestDisplayAndCanonicalAisleSort:
     """Verify Section 5.6 display formatting and canonical aisle ordering."""
