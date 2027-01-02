@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from virtual_chef.aisle_classifier import classify_aisle
 from virtual_chef.ingredient_parser import parse_ingredient
-from virtual_chef.models import Aisle, Ingredient, PlanSelection, Recipe, ShoppingItem
+from virtual_chef.models import Aisle, Ingredient, PantryItem, PlanSelection, Recipe, ShoppingItem
 
 
 class TestQuantityParsing:
@@ -281,3 +281,23 @@ class TestModelValidation:
     def test_recipe_rejects_out_of_range_port(self) -> None:
         with pytest.raises(ValidationError):
             Recipe(title="Bad Port", source_url="https://example.com:99999/recipe")
+
+    def test_pantry_item_quantity_and_unit_validation(self) -> None:
+        binary = PantryItem(item="olive oil", aisle=Aisle.SPICES_OILS)
+        assert binary.quantity is None
+        assert binary.unit is None
+
+        quantified = PantryItem(item="quinoa", quantity=1.5, unit=" cup ")
+        assert quantified.quantity == pytest.approx(1.5)
+        assert quantified.unit == "cup"
+
+        zero_stock = PantryItem(item="quinoa", quantity=0, unit="   ")
+        assert zero_stock.quantity == pytest.approx(0.0)
+        assert zero_stock.unit is None
+
+        for bad in (-1.0, float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValidationError):
+                PantryItem(item="quinoa", quantity=bad, unit="cup")
+
+        with pytest.raises(ValidationError):
+            PantryItem.model_validate({"item": "quinoa", "quantity": True, "unit": "cup"})

@@ -4,7 +4,7 @@ Concise developer and agent reference for `virtual-chef`.
 
 ## Architecture
 
-- Pure, stateless, credential-free Python 3.12+ core under `src/virtual_chef/` (`src/` layout).
+- Pure, stateless, credential-free Python 3.11+ core under `src/virtual_chef/` (`src/` layout).
 - Zero LLM calls or external scraping frameworks: stdlib `html.parser` + `httpx` + `pydantic>=2`.
 - CLI entry point: `virtual-chef` (`virtual_chef.cli:main`).
   - `virtual-chef ingest <url> [--html-file <path>]` — extracts `schema.org/Recipe` JSON-LD and prints canonical `Recipe` JSON to `stdout` (structured `ErrorPayload` JSON to `stderr` with non-zero exit code on failure).

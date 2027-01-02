@@ -3,7 +3,7 @@ name = "virtual-chef"
 version = "0.1.0"
 description = "Deterministic recipe ingestion and meal-prep shopping diff CLI"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27.0",
     "pydantic>=2.0.0",
@@ -33,12 +33,12 @@ testpaths = ["tests"]
 [tool.pyright]
 include = ["src", "tests"]
 extraPaths = ["src"]
-pythonVersion = "3.12"
+pythonVersion = "3.11"
 typeCheckingMode = "strict"
 
 [tool.ruff]
 include = ["src/**/*.py", "tests/**/*.py"]
-target-version = "py312"
+target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]

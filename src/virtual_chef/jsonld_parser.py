@@ -6,7 +6,7 @@ import html
 import json
 import re
 from html.parser import HTMLParser
-from typing import cast
+from typing import TypeAlias, cast
 
 import httpx
 from pydantic import ValidationError
@@ -55,7 +55,7 @@ _METHOD_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("No-Cook", ("no-cook", "no cook")),
 )
 
-type JsonObject = dict[str, object]
+JsonObject: TypeAlias = dict[str, object]
 
 
 class _JsonLdScriptExtractor(HTMLParser):
