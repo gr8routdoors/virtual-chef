@@ -26,6 +26,7 @@ from virtual_chef.unit_normalizer import (
     format_quantity,
     from_base_amount,
     get_unit_dimension,
+    lookup_spice_density_g_per_tsp,
     merge_compatible_quantities,
     normalize_ingredient_name,
     normalize_unit,
@@ -37,7 +38,7 @@ from virtual_chef.unit_normalizer import (
 # (e.g., 3 tsp = 14.78676 ml covers 1 tbsp = 14.7868 ml).
 _COVERAGE_REL_EPS = 1e-4
 
-# Exact allowlisted culinary-modifier prefixes from Virtual Chef v1 Spec Section 5.4.
+# Allowlisted culinary-modifier prefixes (Section 5.4 + common spice/extract phrasing).
 ALLOWED_PANTRY_PREFIXES: frozenset[str] = frozenset(
     {
         "extra virgin",
@@ -47,6 +48,7 @@ ALLOWED_PANTRY_PREFIXES: frozenset[str] = frozenset(
         "unrefined",
         "organic",
         "fresh",
+        "freshly",
         "dried",
         "ground",
         "whole",
@@ -54,6 +56,7 @@ ALLOWED_PANTRY_PREFIXES: frozenset[str] = frozenset(
         "sea",
         "fine",
         "coarse",
+        "pure",
         "unsalted",
         "low-sodium",
         "low sodium",
@@ -108,6 +111,7 @@ class _PantryStock:
     label: str
     is_binary: bool = False
     lots: list[_PantryLot] = field(default_factory=list[_PantryLot])
+    aliases: list[str] = field(default_factory=list[str])
 
 
 def _classify_ingredient_aisle(explicit_aisle: Aisle, raw_name: str, canonical_name: str) -> Aisle:
@@ -178,17 +182,41 @@ def match_pantry_item(canonical_name: str, pantry_lookup: dict[str, str]) -> str
     return pantry_lookup[matched_key] if matched_key is not None else None
 
 
-def _build_pantry_stocks(plan_input: PlanDiffInput) -> dict[str, _PantryStock]:
-    stocks: dict[str, _PantryStock] = {}
+def _index_stock_aliases(
+    active_stocks: dict[str, _PantryStock],
+    warnings: list[str],
+) -> dict[str, _PantryStock]:
+    indexed: dict[str, _PantryStock] = dict(active_stocks)
+    for stock in active_stocks.values():
+        for alias in stock.aliases:
+            alias_norm = normalize_ingredient_name(alias)
+            if not alias_norm:
+                continue
+            existing = indexed.get(alias_norm)
+            if existing is None:
+                indexed[alias_norm] = stock
+            elif existing is not stock:
+                warnings.append(
+                    f"Pantry alias {alias!r} on '{stock.label}' collides with '{existing.label}'; "
+                    f"keeping '{existing.label}'"
+                )
+    return indexed
+
+
+def _build_pantry_stocks(plan_input: PlanDiffInput, warnings: list[str]) -> dict[str, _PantryStock]:
+    primary_stocks: dict[str, _PantryStock] = {}
     for entry in plan_input.pantry_in_stock:
         exact_label = entry.item.strip()
         normalized = normalize_ingredient_name(exact_label)
         if not normalized:
             continue
-        stock = stocks.get(normalized)
+        stock = primary_stocks.get(normalized)
         if stock is None:
             stock = _PantryStock(label=exact_label)
-            stocks[normalized] = stock
+            primary_stocks[normalized] = stock
+        for alias in entry.aliases:
+            if alias not in stock.aliases:
+                stock.aliases.append(alias)
 
         if entry.quantity is None:
             stock.is_binary = True
@@ -215,7 +243,9 @@ def _build_pantry_stocks(plan_input: PlanDiffInput) -> dict[str, _PantryStock]:
                     original_label=lot_label,
                 )
             )
-    return {key: stock for key, stock in stocks.items() if stock.is_binary or stock.lots}
+
+    active_stocks = {key: stock for key, stock in primary_stocks.items() if stock.is_binary or stock.lots}
+    return _index_stock_aliases(active_stocks, warnings)
 
 
 def _format_pantry_lots(lots: list[_PantryLot]) -> str:
@@ -326,6 +356,36 @@ def _shortage_display_units(
     return display_units
 
 
+def _find_convertible_lot(
+    stock: _PantryStock,
+    canonical_name: str,
+    first_unit: str | None,
+    dimension: UnitDimension,
+) -> tuple[_PantryLot, float] | None:
+    compatible_lot = next((lot for lot in stock.lots if units_are_compatible(lot.unit, first_unit)), None)
+    if compatible_lot is not None:
+        return compatible_lot, 1.0
+
+    if dimension not in {UnitDimension.VOLUME, UnitDimension.WEIGHT}:
+        return None
+
+    grams_per_tsp = lookup_spice_density_g_per_tsp(stock.label, *stock.aliases, canonical_name)
+    if grams_per_tsp is None:
+        return None
+
+    target_dimension = UnitDimension.WEIGHT if dimension == UnitDimension.VOLUME else UnitDimension.VOLUME
+    cross_lot = next((lot for lot in stock.lots if lot.dimension == target_dimension), None)
+    if cross_lot is None:
+        return None
+
+    density_g_per_tsp = float(grams_per_tsp)
+    if dimension == UnitDimension.VOLUME:
+        recipe_base_per_lot_base = VOLUME_TO_ML["tsp"] / density_g_per_tsp
+    else:
+        recipe_base_per_lot_base = density_g_per_tsp / VOLUME_TO_ML["tsp"]
+    return cross_lot, recipe_base_per_lot_base
+
+
 def _subtract_quantified_pantry_bucket(
     canonical_name: str,
     bucket_key: _BucketKey,
@@ -369,8 +429,8 @@ def _subtract_quantified_pantry_bucket(
         if canon_unit is not None:
             contributing_units.add(canon_unit)
 
-    compatible_lot = next((lot for lot in stock.lots if units_are_compatible(lot.unit, first_unit)), None)
-    if compatible_lot is None:
+    lot_match = _find_convertible_lot(stock, canonical_name, first_unit, dimension)
+    if lot_match is None:
         if has_remaining_stock:
             warnings.append(
                 f"Cannot subtract pantry item '{stock.label}' ({_format_pantry_lots(stock.lots)}) from "
@@ -392,17 +452,20 @@ def _subtract_quantified_pantry_bucket(
             display=format_display(canonical_name, merged.quantity, merged.unit),
         )
 
-    available = compatible_lot.remaining_base
-    if available > 0 and available >= needed_base * (1.0 - _COVERAGE_REL_EPS):
-        compatible_lot.remaining_base = max(0.0, available - needed_base)
+    compatible_lot, recipe_base_per_lot_base = lot_match
+    available_recipe_base = compatible_lot.remaining_base * recipe_base_per_lot_base
+    if available_recipe_base > 0 and available_recipe_base >= needed_base * (1.0 - _COVERAGE_REL_EPS):
+        consumed_lot_base = needed_base / recipe_base_per_lot_base
+        compatible_lot.remaining_base = max(0.0, compatible_lot.remaining_base - consumed_lot_base)
         excluded_groups[(canonical_name, stock.label)].extend(sources)
         return None
 
-    shortage_base = needed_base - available
+    shortage_base = needed_base - available_recipe_base
     compatible_lot.remaining_base = 0.0
+    same_dim_pantry_unit = compatible_lot.unit if compatible_lot.dimension == dimension else None
     display_units = (
-        _shortage_display_units(shortage_base, dimension, contributing_units, compatible_lot.unit)
-        if available > 0
+        _shortage_display_units(shortage_base, dimension, contributing_units, same_dim_pantry_unit)
+        if available_recipe_base > 0
         else contributing_units
     )
     net = from_base_amount(
@@ -486,10 +549,21 @@ def _merge_name_group(
     return items
 
 
+def _match_priority(name: str, matched_key: str | None, pantry_stocks: Mapping[str, _PantryStock]) -> int:
+    if matched_key is None:
+        return 3
+    stock = pantry_stocks[matched_key]
+    if normalize_ingredient_name(stock.label) == name:
+        return 0
+    if matched_key == name:
+        return 1
+    return 2
+
+
 def compute_plan_diff(plan_input: PlanDiffInput) -> PlanDiffOutput:
     """Scale recipe selections, subtract in-stock pantry staples, merge units, and sort by aisle."""
     warnings: list[str] = []
-    pantry_stocks = _build_pantry_stocks(plan_input)
+    pantry_stocks = _build_pantry_stocks(plan_input, warnings)
 
     grouped_entries: dict[str, list[_ScaledIngredient]] = defaultdict(list)
     for selection in plan_input.selections:
@@ -500,7 +574,10 @@ def compute_plan_diff(plan_input: PlanDiffInput) -> PlanDiffOutput:
     excluded_groups: dict[tuple[str, str], list[str]] = defaultdict(list)
 
     matched_keys = {name: find_matching_pantry_key(name, pantry_stocks) for name in grouped_entries}
-    ordered_names = sorted(grouped_entries, key=lambda name: (0 if matched_keys[name] == name else 1, name))
+    ordered_names = sorted(
+        grouped_entries,
+        key=lambda name: (_match_priority(name, matched_keys[name], pantry_stocks), name),
+    )
 
     for canonical_name in ordered_names:
         entries = grouped_entries[canonical_name]

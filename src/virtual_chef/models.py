@@ -174,6 +174,15 @@ class PlanSelection(BaseModel):
         return _validate_positive_finite(value, field_name="target_servings")
 
 
+def _normalize_aliases(values: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for raw in values:
+        stripped = raw.strip()
+        if stripped:
+            cleaned.append(stripped)
+    return cleaned
+
+
 class PantryItem(BaseModel):
     """An evergreen pantry staple currently in stock, optionally quantified."""
 
@@ -181,6 +190,7 @@ class PantryItem(BaseModel):
     aisle: Aisle | None = None
     quantity: float | None = None
     unit: str | None = None
+    aliases: list[str] = Field(default_factory=list[str])
 
     @field_validator("item")
     @classmethod
@@ -213,6 +223,11 @@ class PantryItem(BaseModel):
             return None
         stripped = value.strip()
         return stripped or None
+
+    @field_validator("aliases")
+    @classmethod
+    def _validate_aliases(cls, value: list[str]) -> list[str]:
+        return _normalize_aliases(value)
 
 
 class PlanDiffInput(BaseModel):
@@ -282,6 +297,7 @@ class PantryRow(BaseModel):
     quantity: float | None = None
     unit: str | None = None
     in_stock: bool
+    aliases: list[str] = Field(default_factory=list[str])
 
     @field_validator("id")
     @classmethod
@@ -320,6 +336,11 @@ class PantryRow(BaseModel):
             return None
         stripped = value.strip()
         return stripped or None
+
+    @field_validator("aliases")
+    @classmethod
+    def _validate_aliases(cls, value: list[str]) -> list[str]:
+        return _normalize_aliases(value)
 
 
 class PantryDelta(BaseModel):

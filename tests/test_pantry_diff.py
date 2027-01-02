@@ -873,3 +873,155 @@ class TestCliPlanDiff:
         captured_bad = capsys.readouterr()
         assert bad_code == 1
         assert ErrorPayload.model_validate_json(captured_bad.err).error_code == ErrorCode.INVALID_INPUT
+
+
+class TestTrackedSpicesAndAliases:
+    """Verify PR #5 gram-tracked spice density subtraction, Pantry.Aliases, and false-positive guards."""
+
+    def test_gram_tracked_spices_subtract_us_volume_recipes_and_emit_net_shortage(self) -> None:
+        r1 = _make_recipe(
+            "Greek Chicken",
+            [
+                # 2 tsp oregano = 2.0 g -> covered by 3 g pantry (leaves 1.0 g = 1 tsp)
+                Ingredient(raw="2 tsp dried oregano", quantity=2.0, unit="tsp", name="dried oregano"),
+                # 1 tsp kosher salt matched via Sea Salt alias "salt" = 6.0 g -> covered by 150 g
+                Ingredient(raw="1 tsp kosher salt", quantity=1.0, unit="tsp", name="kosher salt"),
+                # 1 tsp freshly ground black pepper = 2.3 g -> covered by 44 g
+                Ingredient(
+                    raw="1 tsp freshly ground black pepper",
+                    quantity=1.0,
+                    unit="tsp",
+                    name="freshly ground black pepper",
+                ),
+                # 1 tsp pure vanilla extract -> volume-to-volume against 1 fl oz (6 tsp)
+                Ingredient(raw="1 tsp pure vanilla extract", quantity=1.0, unit="tsp", name="pure vanilla extract"),
+            ],
+        )
+        r2 = _make_recipe(
+            "Herb Roasted Veg",
+            [
+                # Additional 2 tsp oregano -> 4 tsp total needed vs 3 g (3 tsp) on hand -> 1 tsp shortage
+                Ingredient(raw="2 tsp oregano", quantity=2.0, unit="tsp", name="oregano"),
+            ],
+        )
+        pantry = [
+            PantryItem(item="Oregano", aisle=Aisle.SPICES_OILS, quantity=3.0, unit="g", aliases=["dried oregano"]),
+            PantryItem(item="Sea Salt", aisle=Aisle.SPICES_OILS, quantity=150.0, unit="g", aliases=["salt"]),
+            PantryItem(
+                item="Black Pepper",
+                aisle=Aisle.SPICES_OILS,
+                quantity=44.0,
+                unit="g",
+                aliases=["ground black pepper"],
+            ),
+            PantryItem(item="Vanilla Extract", aisle=Aisle.SPICES_OILS, quantity=1.0, unit="fl oz"),
+        ]
+
+        output = compute_plan_diff(
+            PlanDiffInput(
+                selections=[PlanSelection(recipe=r1), PlanSelection(recipe=r2)],
+                pantry_in_stock=pantry,
+            )
+        )
+        assert output.warnings == []
+
+        # Exact match "oregano" (2 tsp = 2 g) runs first, leaving 1 g (1 tsp) for "dried oregano" (2 tsp) -> 1 tsp net
+        assert len(output.items) == 1
+        assert output.items[0].name == "dried oregano"
+        assert output.items[0].quantity == pytest.approx(1.0)
+        assert output.items[0].unit == "tsp"
+        assert output.items[0].display == "Dried oregano — 1 tsp"
+
+        excluded = {(ex.name, ex.matched_pantry_item) for ex in output.excluded_pantry}
+        assert excluded == {
+            ("oregano", "Oregano"),
+            ("kosher salt", "Sea Salt"),
+            ("freshly ground black pepper", "Black Pepper"),
+            ("pure vanilla extract", "Vanilla Extract"),
+        }
+
+    def test_reverse_cross_dimension_spice_and_unmapped_item_still_warns(self) -> None:
+        recipe = _make_recipe(
+            "Spice Check",
+            [
+                # Recipe in g, pantry in tsp (mapped spice: cumin 2.1 g/tsp -> 2 tsp = 4.2 g covers 4 g)
+                Ingredient(raw="4 g cumin", quantity=4.0, unit="g", name="cumin"),
+                # Unmapped item (cinnamon sticks): never guess g <-> tsp
+                Ingredient(raw="1 tsp cinnamon sticks", quantity=1.0, unit="tsp", name="cinnamon sticks"),
+            ],
+        )
+        pantry = [
+            PantryItem(item="Cumin", aisle=Aisle.SPICES_OILS, quantity=2.0, unit="tsp"),
+            PantryItem(item="Cinnamon Sticks", aisle=Aisle.SPICES_OILS, quantity=130.0, unit="g"),
+        ]
+
+        output = compute_plan_diff(PlanDiffInput(selections=[PlanSelection(recipe=recipe)], pantry_in_stock=pantry))
+        assert [(ex.name, ex.matched_pantry_item) for ex in output.excluded_pantry] == [("cumin", "Cumin")]
+        assert len(output.items) == 1
+        assert output.items[0].name == "cinnamon stick"
+        assert output.items[0].quantity == pytest.approx(1.0)
+        assert output.items[0].unit == "tsp"
+        assert len(output.warnings) == 1
+        assert "Cinnamon Sticks" in output.warnings[0]
+
+    def test_aliases_matching_primary_precedence_and_nuts_pasta_guards(self) -> None:
+        recipe = _make_recipe(
+            "Pantry Aliases & Guards",
+            [
+                Ingredient(raw="2 tbsp low-sodium soy sauce", quantity=2.0, unit="tbsp", name="low-sodium soy sauce"),
+                Ingredient(raw="1 tsp italian seasoning", quantity=1.0, unit="tsp", name="italian seasoning"),
+                Ingredient(raw="1 tsp n'orleans cajun", quantity=1.0, unit="tsp", name="n'orleans cajun"),
+                # Must NOT match Mixed Nuts / Nuts or Pasta
+                Ingredient(raw="1/2 cup walnuts", quantity=0.5, unit="cup", name="walnuts"),
+                Ingredient(raw="1/2 cup pecans", quantity=0.5, unit="cup", name="pecans"),
+                Ingredient(raw="8 oz egg noodles", quantity=8.0, unit="oz", name="egg noodles"),
+            ],
+        )
+        pantry = [
+            PantryItem(
+                item="Tamari",
+                aisle=Aisle.SPICES_OILS,
+                quantity=7.0,
+                unit="fl oz",
+                aliases=["soy sauce", "gluten-free soy sauce"],
+            ),
+            PantryItem(
+                item="Italian Herb Seasoning",
+                aisle=Aisle.SPICES_OILS,
+                quantity=5.0,
+                unit="g",
+                aliases=["italian herb", "italian seasoning"],
+            ),
+            PantryItem(
+                item="N'Orleans Cajun Seasoning",
+                aisle=Aisle.SPICES_OILS,
+                quantity=30.0,
+                unit="g",
+                aliases=["n\u2019orleans cajun"],
+            ),
+            PantryItem(item="Mixed Nuts", aisle=Aisle.GRAINS_DRY_GOODS, quantity=500.0, unit="g"),
+            PantryItem(item="Pasta", aisle=Aisle.GRAINS_DRY_GOODS, quantity=2.0, unit="lb"),
+        ]
+
+        output = compute_plan_diff(PlanDiffInput(selections=[PlanSelection(recipe=recipe)], pantry_in_stock=pantry))
+        assert output.warnings == []
+        assert {(ex.name, ex.matched_pantry_item) for ex in output.excluded_pantry} == {
+            ("low-sodium soy sauce", "Tamari"),
+            ("italian seasoning", "Italian Herb Seasoning"),
+            ("n'orleans cajun", "N'Orleans Cajun Seasoning"),
+        }
+        assert {item.name for item in output.items} == {"walnut", "pecan", "egg noodle"}
+
+    def test_alias_collision_preserves_primary_item_and_emits_warning(self) -> None:
+        recipe = _make_recipe(
+            "Salt Collision",
+            [Ingredient(raw="1 tsp salt", quantity=1.0, unit="tsp", name="salt")],
+        )
+        pantry = [
+            PantryItem(item="Sea Salt", aisle=Aisle.SPICES_OILS, quantity=150.0, unit="g", aliases=["salt"]),
+            PantryItem(item="Salt", aisle=Aisle.SPICES_OILS, quantity=50.0, unit="g"),
+        ]
+        output = compute_plan_diff(PlanDiffInput(selections=[PlanSelection(recipe=recipe)], pantry_in_stock=pantry))
+        assert [(ex.name, ex.matched_pantry_item) for ex in output.excluded_pantry] == [("salt", "Salt")]
+        assert len(output.warnings) == 1
+        assert "collides" in output.warnings[0]

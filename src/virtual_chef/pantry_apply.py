@@ -19,7 +19,12 @@ from virtual_chef.models import (
     VirtualChefError,
 )
 from virtual_chef.pantry_diff import find_matching_pantry_key
-from virtual_chef.unit_normalizer import CASE_SENSITIVE_UNIT_ALIASES, UNIT_ALIASES, normalize_ingredient_name
+from virtual_chef.unit_normalizer import (
+    CASE_SENSITIVE_UNIT_ALIASES,
+    UNIT_ALIASES,
+    lookup_spice_density_g_per_tsp,
+    normalize_ingredient_name,
+)
 
 # Subtraction remainder at or below 1e-3 clamps cleanly to 0.0 and marks depleted=True.
 DEPLETION_EPSILON = Decimal("0.001")
@@ -92,10 +97,19 @@ def normalize_pantry_apply_unit(unit: str | None) -> str | None:
     return None
 
 
-def convert_decimal_unit(amount: Decimal, from_unit: str, to_unit: str) -> Decimal | None:
-    """Convert ``amount`` between compatible same-dimension canonical units using ``Decimal``.
+def convert_decimal_unit(
+    amount: Decimal,
+    from_unit: str,
+    to_unit: str,
+    *,
+    grams_per_tsp: Decimal | None = None,
+) -> Decimal | None:
+    """Convert ``amount`` between compatible canonical units using ``Decimal``.
 
-    Returns ``None`` when dimensions mismatch (never invents density conversions).
+    Performs exact same-dimension conversions (volume<->volume, weight<->weight, or exact
+    discrete match). Cross-dimension volume<->weight conversion is allowed **only** when
+    an explicit curated ``grams_per_tsp`` spice density is provided; otherwise returns
+    ``None`` without guessing.
     """
     if from_unit == to_unit:
         return amount
@@ -103,6 +117,14 @@ def convert_decimal_unit(amount: Decimal, from_unit: str, to_unit: str) -> Decim
         return (amount * _VOLUME_TO_ML_DEC[from_unit]) / _VOLUME_TO_ML_DEC[to_unit]
     if from_unit in _WEIGHT_TO_G_DEC and to_unit in _WEIGHT_TO_G_DEC:
         return (amount * _WEIGHT_TO_G_DEC[from_unit]) / _WEIGHT_TO_G_DEC[to_unit]
+    if grams_per_tsp is not None and grams_per_tsp > 0:
+        if from_unit in _VOLUME_TO_ML_DEC and to_unit in _WEIGHT_TO_G_DEC:
+            tsp_amount = (amount * _VOLUME_TO_ML_DEC[from_unit]) / _VOLUME_TO_ML_DEC["tsp"]
+            return (tsp_amount * grams_per_tsp) / _WEIGHT_TO_G_DEC[to_unit]
+        if from_unit in _WEIGHT_TO_G_DEC and to_unit in _VOLUME_TO_ML_DEC:
+            grams = amount * _WEIGHT_TO_G_DEC[from_unit]
+            tsp_amount = grams / grams_per_tsp
+            return (tsp_amount * _VOLUME_TO_ML_DEC["tsp"]) / _VOLUME_TO_ML_DEC[to_unit]
     return None
 
 
@@ -141,6 +163,21 @@ def _index_pantry_rows(
             )
         else:
             by_norm[norm] = state
+
+    # Pass 2: index aliases so primary item names always take precedence over aliases.
+    for state in states:
+        for alias in state.row.aliases:
+            alias_norm = normalize_ingredient_name(alias)
+            if not alias_norm:
+                continue
+            existing = by_norm.get(alias_norm)
+            if existing is None:
+                by_norm[alias_norm] = state
+            elif existing is not state:
+                warnings.append(
+                    f"Pantry alias {alias!r} on '{state.row.item}' (id={state.row.id!r}) "
+                    f"collides with '{existing.row.item}' (id={existing.row.id!r}); keeping first row"
+                )
 
     return states, by_norm
 
@@ -192,7 +229,8 @@ def _apply_restock_delta(
         )
         return
 
-    converted = convert_decimal_unit(delta_qty, delta_unit, row_unit)
+    grams_per_tsp = lookup_spice_density_g_per_tsp(row.item, *row.aliases, delta.item)
+    converted = convert_decimal_unit(delta_qty, delta_unit, row_unit, grams_per_tsp=grams_per_tsp)
     if converted is None:
         warnings.append(
             f"Cannot restock '{row.item}' ({delta.unit}) into pantry unit '{state.unit}': "
@@ -301,7 +339,8 @@ def _apply_consume_ingredient(
         return
 
     scaled_qty = Decimal(str(ingredient.quantity)) * scale_factor
-    converted = convert_decimal_unit(scaled_qty, ing_unit, row_unit)
+    grams_per_tsp = lookup_spice_density_g_per_tsp(row.item, *row.aliases, ingredient.name)
+    converted = convert_decimal_unit(scaled_qty, ing_unit, row_unit, grams_per_tsp=grams_per_tsp)
     if converted is None:
         warnings.append(
             f"Cannot consume '{ingredient.name}' ({raw_ing_unit or 'count'}) from pantry item '{row.item}' "
